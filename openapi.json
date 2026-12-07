@@ -1955,7 +1955,8 @@
           "Spent",
           "SpentUnconfirmed",
           "Unconfirmed",
-          "Rejected"
+          "Rejected",
+          "Invalid"
         ]
       },
       "RecipientRequest": {

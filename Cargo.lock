@@ -4060,6 +4060,7 @@ dependencies = [
  "hmac",
  "log",
  "log4rs",
+ "minotari-scanning",
  "minotari-wallet-core",
  "rand 0.8.5",
  "reqwest",

@@ -1405,32 +1405,15 @@ pub fn soft_delete_outputs_from_height(conn: &Connection, account_id: i64, heigh
     };
 
     for output_row in outputs_to_delete {
-        // Only a credit is reversed: an output that never credited the balance (a burn) has none.
-        let Some(original_id) = get_balance_change_id_by_output(conn, output_row.id)? else {
-            continue;
-        };
-        mark_balance_change_as_reversed(conn, original_id)?;
-
-        let balance_change = BalanceChange {
+        reverse_output_credit(
+            conn,
             account_id,
-            caused_by_output_id: Some(output_row.id),
-            caused_by_input_id: None,
-            description: format!("Reversal: Output found in blockchain scan (reorg at height {})", height),
-            balance_credit: 0.into(),
-            balance_debit: (output_row.value as u64).into(),
-            effective_date: now.naive_utc(),
-            effective_height: height,
-            claimed_recipient_address: None,
-            claimed_sender_address: None,
-            memo_parsed: None,
-            memo_hex: None,
-            claimed_fee: None,
-            claimed_amount: None,
-            is_reversal: true,
-            reversal_of_balance_change_id: Some(original_id),
-            is_reversed: false,
-        };
-        insert_balance_change(conn, &balance_change)?;
+            output_row.id,
+            output_row.value as u64,
+            format!("Reversal: Output found in blockchain scan (reorg at height {})", height),
+            height,
+            now,
+        )?;
     }
 
     conn.execute(
@@ -1450,6 +1433,81 @@ pub fn soft_delete_outputs_from_height(conn: &Connection, account_id: i64, heigh
         },
     )?;
 
+    Ok(())
+}
+
+/// Marks the credit for output `output_id` reversed and records the debit that reverses it.
+fn reverse_output_credit(
+    conn: &Connection,
+    account_id: i64,
+    output_id: i64,
+    value: u64,
+    description: String,
+    height: u64,
+    now: DateTime<Utc>,
+) -> WalletDbResult<()> {
+    // Only a credit is reversed: an output that never credited the balance (a burn) has none.
+    let Some(original_id) = get_balance_change_id_by_output(conn, output_id)? else {
+        return Ok(());
+    };
+    mark_balance_change_as_reversed(conn, original_id)?;
+
+    let balance_change = BalanceChange {
+        account_id,
+        caused_by_output_id: Some(output_id),
+        caused_by_input_id: None,
+        description,
+        balance_credit: 0.into(),
+        balance_debit: value.into(),
+        effective_date: now.naive_utc(),
+        effective_height: height,
+        claimed_recipient_address: None,
+        claimed_sender_address: None,
+        memo_parsed: None,
+        memo_hex: None,
+        claimed_fee: None,
+        claimed_amount: None,
+        is_reversal: true,
+        reversal_of_balance_change_id: Some(original_id),
+        is_reversed: false,
+    };
+    insert_balance_change(conn, &balance_change)?;
+    Ok(())
+}
+
+/// Takes an output this wallet cannot spend alone out of its funds: its credit is reversed and the row is marked
+/// `INVALID` and soft-deleted, so no balance, selection, spend-matching or reorg query sees it again.
+pub fn invalidate_output(
+    conn: &Connection,
+    account_id: i64,
+    output_id: i64,
+    value: u64,
+    height: u64,
+) -> WalletDbResult<()> {
+    warn!(
+        target: "audit",
+        account_id = account_id,
+        output_id = output_id;
+        "DB: Invalidating output the wallet cannot spend alone"
+    );
+    let now = Utc::now();
+    reverse_output_credit(
+        conn,
+        account_id,
+        output_id,
+        value,
+        "Reversal: Output cannot be spent by this wallet alone".to_string(),
+        height,
+        now,
+    )?;
+    conn.execute(
+        "UPDATE outputs SET status = :invalid, deleted_at = :now WHERE id = :id",
+        named_params! {
+            ":invalid": OutputStatus::Invalid.to_string(),
+            ":now": now,
+            ":id": output_id,
+        },
+    )?;
     Ok(())
 }
 

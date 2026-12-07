@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::tempdir;
 
-use super::test_fixture::{ConsoleFixtureBuilder, insert_test_completed_transaction, insert_test_scanned_block};
+use super::test_fixture::{
+    ConsoleFixtureBuilder, insert_test_completed_transaction, insert_test_output, insert_test_scanned_block,
+};
 use super::{MigrationOptions, run_migration};
 
 const SOURCE_PASSPHRASE: &str = "old-console-wallet-pw";
@@ -320,4 +322,73 @@ fn migration_rejects_duplicate_account_name() {
         msg.contains("already") || msg.contains("imported"),
         "expected duplicate-account error, got: {msg}"
     );
+}
+
+#[test]
+fn migration_skips_unspent_outputs_the_wallet_cannot_spend_alone() {
+    use tari_script::{TariScript, push_pubkey_script, script};
+    use tari_transaction_components::{
+        MicroMinotari,
+        key_manager::{
+            KeyManager, TransactionKeyManagerInterface,
+            wallet_types::{SeedWordsWallet, WalletType},
+        },
+        test_helpers::{TestParams, create_wallet_output_with_data},
+        transaction_components::{OutputFeatures, WalletOutput},
+    };
+
+    let temp = tempdir().expect("temp dir");
+    let builder = ConsoleFixtureBuilder::new(SOURCE_PASSPHRASE);
+    let key_manager = KeyManager::new(WalletType::SeedWords(
+        SeedWordsWallet::construct_new(builder.seed.clone()).unwrap(),
+    ))
+    .unwrap();
+    let fixture = builder.write(temp.path()).expect("write console fixture");
+    let output = |script: TariScript, value: u64| -> WalletOutput {
+        create_wallet_output_with_data(
+            script,
+            OutputFeatures::default(),
+            &TestParams::new(&key_manager),
+            MicroMinotari(value),
+            &key_manager,
+        )
+        .unwrap()
+    };
+    const UNSPENT: i32 = 0;
+    const INCOMING: i32 = 0;
+    const MINED_CONFIRMED: i32 = 6;
+
+    let payment = output(push_pubkey_script(&key_manager.get_spend_key().pub_key), 1_000);
+    insert_test_output(&fixture.db_path, &payment, UNSPENT, 1).expect("seed payment");
+    insert_test_completed_transaction(&fixture.db_path, 1, 1_000, 0, INCOMING, MINED_CONFIRMED, Some(100))
+        .expect("seed payment tx");
+    // The sender of a Nop output knows its mask and can spend it back
+    let clawback = output(script!(Nop).unwrap(), 50_000);
+    insert_test_output(&fixture.db_path, &clawback, UNSPENT, 2).expect("seed clawback");
+    insert_test_completed_transaction(&fixture.db_path, 2, 50_000, 0, INCOMING, MINED_CONFIRMED, Some(100))
+        .expect("seed clawback tx");
+
+    let dest_db = temp.path().join("destination_wallet.sqlite3");
+    let report = run_migration(MigrationOptions {
+        source_db_path: fixture.db_path,
+        source_passphrase: fixture.passphrase,
+        destination_db_path: dest_db.clone(),
+        destination_passphrase: DEST_PASSPHRASE.to_string(),
+        account_name: "imported".to_string(),
+        dry_run: false,
+    })
+    .expect("migration succeeds");
+
+    assert_eq!(report.outputs_migrated, 1);
+    assert_eq!(report.outputs_skipped, 1);
+    assert_eq!(report.balance_credit, MicroMinotari(1_000));
+    let conn = Connection::open(&dest_db).expect("open destination");
+    let displayed: Vec<String> = conn
+        .prepare("SELECT id FROM displayed_transactions")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(displayed, vec!["1".to_string()]);
 }

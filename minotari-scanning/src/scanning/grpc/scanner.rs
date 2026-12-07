@@ -13,6 +13,7 @@ use std::{sync::RwLock, time::Duration};
 use crate::{
     BlockHeaderInfo,
     errors::{WalletError, WalletResult},
+    exclusive_spend::exclusively_spendable,
     scanning::{
         BlockScanResult, InProgressScan, ScanConfig, TipInfo, interface::BlockchainScanner, validate_mined_timestamp,
     },
@@ -217,11 +218,21 @@ where
         output: &TransactionOutput,
     ) -> WalletResult<Option<(WalletOutput, usize)>> {
         for (index, key_manager) in self.key_managers.iter().enumerate() {
-            if let Some((commitment_mask, value, memo, _provenance)) = key_manager.try_output_key_recovery(
+            if let Some((commitment_mask, value, memo, provenance)) = key_manager.try_output_key_recovery(
                 &output.commitment,
                 &output.encrypted_data,
                 &output.sender_offset_public_key,
             )? {
+                if exclusively_spendable(
+                    output.features.output_type,
+                    &output.script,
+                    &output.covenant,
+                    provenance.into(),
+                )
+                .is_err()
+                {
+                    return Ok(None);
+                }
                 return WalletOutput::new_imported(value, commitment_mask, memo, output.clone(), key_manager)
                     .map_or_else(|_| Ok(None), |wallet_output| Ok(Some((wallet_output, index))));
             }

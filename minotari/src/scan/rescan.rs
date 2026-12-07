@@ -199,10 +199,13 @@ mod tests {
     use std::time::Duration;
     use tari_common::configuration::Network;
     use tari_common_types::seeds::cipher_seed::CipherSeed;
-    use tari_script::script;
+    use tari_script::push_pubkey_script;
     use tari_transaction_components::{
         MicroMinotari,
-        key_manager::wallet_types::{SeedWordsWallet, WalletType},
+        key_manager::{
+            TransactionKeyManagerInterface,
+            wallet_types::{SeedWordsWallet, WalletType},
+        },
         rpc::models::{
             BlockUtxoInfo, GetUtxosByBlockResponse, MinimalUtxoSyncInfo, SyncUtxosByBlockResponseV0,
             SyncUtxosByBlockResponseV1,
@@ -339,7 +342,7 @@ mod tests {
             .get_key_manager(PASSWORD)
             .unwrap();
         let output = create_wallet_output_with_data(
-            script!(Nop).unwrap(),
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
             OutputFeatures::default(),
             &TestParams::new(&key_manager),
             MicroMinotari(1_000_000),

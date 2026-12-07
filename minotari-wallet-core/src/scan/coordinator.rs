@@ -232,6 +232,7 @@ impl ScanCoordinator {
     ) -> Result<Option<AccountSyncTarget>, ScanError> {
         let key_manager = account.get_key_manager(password)?;
         let view_key = key_manager.get_private_view_key();
+        super::exclusive_spend_migration::invalidate_not_exclusively_spendable_outputs(conn, account.id, &key_manager)?;
         let reorg_result = unless_cancelled(
             cancel,
             reorg::handle_reorgs(scanner, conn, account.id, self.webhook_config.clone()),
@@ -1872,7 +1873,7 @@ mod tests {
     use tari_common_types::seeds::cipher_seed::CipherSeed;
     use tari_common_types::transaction::TxId;
     use tari_common_types::types::FixedHash;
-    use tari_script::script;
+    use tari_script::{push_pubkey_script, script};
     use tari_transaction_components::MicroMinotari;
     use tari_transaction_components::key_manager::KeyManager;
     use tari_transaction_components::key_manager::TransactionKeyManagerInterface;
@@ -3096,7 +3097,7 @@ mod tests {
         let key_manager = account.get_key_manager("password").expect("key manager");
         let new_output = |value| {
             create_wallet_output_with_data(
-                script!(Nop).unwrap(),
+                push_pubkey_script(&key_manager.get_spend_key().pub_key),
                 OutputFeatures::default(),
                 &TestParams::new(&key_manager),
                 MicroMinotari(value),
@@ -3159,7 +3160,7 @@ mod tests {
         let account = account(&setup.pool);
         let key_manager = account.get_key_manager("password").expect("key manager");
         let received = create_wallet_output_with_data(
-            script!(Nop).unwrap(),
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
             OutputFeatures::default(),
             &TestParams::new(&key_manager),
             MicroMinotari(2_000_000),

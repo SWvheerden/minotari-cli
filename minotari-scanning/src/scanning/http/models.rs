@@ -9,7 +9,10 @@ use tari_transaction_components::{
 };
 use tari_utilities::ByteArray;
 
-use crate::WalletError;
+use crate::{
+    WalletError,
+    exclusive_spend::{SpendProvenance, exclusively_spendable},
+};
 
 /// HTTP API tip info response - matches the actual API structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +74,7 @@ pub struct IncompleteScannedOutput {
     pub encrypted_data: EncryptedData,
     pub memo: MemoField,
     pub key_manager_index: usize,
+    pub provenance: SpendProvenance,
 }
 
 impl IncompleteScannedOutput {
@@ -80,6 +84,7 @@ impl IncompleteScannedOutput {
         commitment_mask_key_id: TariKeyId,
         memo: MemoField,
         index: usize,
+        provenance: SpendProvenance,
     ) -> Result<Self, WalletError> {
         let output_hash = FixedHash::try_from(scanning_info.min_info.output_hash.clone())
             .map_err(|e| WalletError::DataError(e.to_string()))?;
@@ -91,6 +96,7 @@ impl IncompleteScannedOutput {
             encrypted_data: scanning_info.encrypted_data.clone(),
             memo,
             key_manager_index: index,
+            provenance,
         })
     }
 
@@ -99,6 +105,16 @@ impl IncompleteScannedOutput {
         output: TransactionOutput,
         key_manager: &KM,
     ) -> Result<Option<WalletOutput>, WalletError> {
+        if exclusively_spendable(
+            output.features.output_type,
+            &output.script,
+            &output.covenant,
+            self.provenance,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
         match WalletOutput::new_imported(
             self.value,
             self.commitment_mask_key_id.clone(),
@@ -136,5 +152,77 @@ impl TryFrom<MinimalUtxoSyncInfo> for ScanningOutputStruct {
             encrypted_data,
             sender_offset_public_key,
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tari_script::script;
+    use tari_transaction_components::{
+        key_manager::KeyManager,
+        transaction_components::{OutputFeatures, OutputType},
+    };
+
+    use super::*;
+
+    fn scanned(provenance: SpendProvenance, key_manager: &KeyManager) -> IncompleteScannedOutput {
+        IncompleteScannedOutput {
+            output_hash: FixedHash::zero(),
+            value: MicroMinotari(100),
+            commitment_mask_key_id: key_manager.get_random_key(None, None).unwrap().key_id,
+            sender_offset_public_key: CompressedPublicKey::default(),
+            encrypted_data: EncryptedData::default(),
+            memo: MemoField::new_empty(),
+            key_manager_index: 0,
+            provenance,
+        }
+    }
+
+    #[test]
+    fn an_output_the_wallet_cannot_spend_alone_is_not_a_wallet_output() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let nop = |features| TransactionOutput {
+            features,
+            script: script!(Nop).unwrap(),
+            ..Default::default()
+        };
+
+        // A sender who paid with a Nop script knows the mask and can take it back
+        let clawback = nop(OutputFeatures::default());
+        assert!(
+            scanned(SpendProvenance::DiffieHellman, &key_manager)
+                .to_wallet_output(clawback, &key_manager)
+                .unwrap()
+                .is_none()
+        );
+        let to_spend_key = script!(PushPubKey(Box::new(key_manager.get_spend_key().pub_key))).unwrap();
+        let received_burn = TransactionOutput {
+            script: to_spend_key.clone(),
+            ..nop(OutputFeatures::create_burn_output())
+        };
+        assert!(
+            scanned(SpendProvenance::DiffieHellman, &key_manager)
+                .to_wallet_output(received_burn, &key_manager)
+                .unwrap()
+                .is_none()
+        );
+        let payment = TransactionOutput {
+            script: to_spend_key,
+            ..Default::default()
+        };
+        assert!(
+            scanned(SpendProvenance::DiffieHellman, &key_manager)
+                .to_wallet_output(payment, &key_manager)
+                .unwrap()
+                .is_some()
+        );
+
+        // The wallet's own burn is still recognised
+        let own_burn = nop(OutputFeatures::create_burn_output());
+        let wallet_output = scanned(SpendProvenance::OwnViewKey, &key_manager)
+            .to_wallet_output(own_burn, &key_manager)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wallet_output.features().output_type, OutputType::Burn);
     }
 }

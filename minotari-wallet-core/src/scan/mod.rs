@@ -168,6 +168,7 @@ pub mod types;
 mod builder;
 mod config;
 mod coordinator;
+mod exclusive_spend_migration;
 mod scanner_state_manager;
 
 pub use builder::Scanner;

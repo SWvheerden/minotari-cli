@@ -29,12 +29,13 @@
 //! All inserts happen inside a single SQLite transaction. If any step fails
 //! the whole thing rolls back, leaving the destination wallet untouched.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
-use log::{info, trace};
+use log::{info, trace, warn};
+use minotari_scanning::exclusive_spend::stored_output_exclusively_spendable;
 use rusqlite::{Connection, named_params};
 use tari_common_types::{seeds::cipher_seed::CipherSeed, tari_address::TariAddress, types::PrivateKey};
 use tari_transaction_components::MicroMinotari;
@@ -260,6 +261,8 @@ fn migrate_in_transaction(
     // each output exactly once.
     let mut received_outputs_by_tx_id: HashMap<u64, Vec<MatchedOutput>> = HashMap::new();
     let mut spent_outputs_by_tx_id: HashMap<u64, Vec<MatchedOutput>> = HashMap::new();
+    // Transactions that received an output the new wallet does not take on as funds
+    let mut not_received_tx_ids: HashSet<u64> = HashSet::new();
 
     // 5. Outputs.
     for raw in outputs {
@@ -270,6 +273,27 @@ fn migrate_in_transaction(
             },
             Some(c) => c,
         };
+
+        // The console wallet credited every output it could decrypt. One it has not spent is only taken on if this
+        // wallet can spend it alone.
+        if !converted.legacy_status.is_spent()
+            && let Err(reason) =
+                stored_output_exclusively_spendable(&key_manager, &converted.wallet_output).map_err(|e| {
+                    anyhow!(
+                        "Failed to check whether output {} is spendable: {e}",
+                        converted.output_hash
+                    )
+                })?
+        {
+            warn!(
+                target: "audit",
+                reason:% = reason;
+                "Migration: skipping an output this wallet cannot spend alone"
+            );
+            report.outputs_skipped = report.outputs_skipped.saturating_add(1);
+            not_received_tx_ids.extend(converted.received_in_tx_id);
+            continue;
+        }
 
         // Pre-track the unspent value as the source-of-truth balance BEFORE
         // any insert, so we can cross-check the imported balance below
@@ -346,6 +370,9 @@ fn migrate_in_transaction(
         let spent = spent_outputs_by_tx_id.remove(&tx_id).unwrap_or_default();
         let matched = MatchedOutputs { received, spent };
         let had_matched = !matched.is_empty();
+        if !had_matched && not_received_tx_ids.contains(&tx_id) {
+            continue;
+        }
 
         let converted = convert_transaction(raw_tx, account_id, &matched)?;
         // Hard-fail rather than skip: a partial transaction history is worse

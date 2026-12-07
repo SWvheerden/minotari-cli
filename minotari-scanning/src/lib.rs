@@ -9,6 +9,7 @@
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
 pub mod errors;
+pub mod exclusive_spend;
 mod key_manager_builder;
 pub mod scanning;
 pub use errors::*;
