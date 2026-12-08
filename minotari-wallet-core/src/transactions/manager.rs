@@ -2610,6 +2610,7 @@ mod tests {
             },
             request: prepared,
             receipt: None,
+            payload_signature: None,
         };
         (sender, signed)
     }

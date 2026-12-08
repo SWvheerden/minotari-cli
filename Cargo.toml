@@ -16,15 +16,15 @@ repository = "https://github.com/tari-project/minotari-cli"
 
 
 [workspace.dependencies]
-tari_common = { version = "6.3.0-pre.6"}
-tari_common_types = { version = "6.3.0-pre.6" }
+tari_common = { version = "6.3.0"}
+tari_common_types = { version = "6.3.0" }
 tari_crypto = { version = "0.24.1", features = ["borsh"] }
 tari_utilities = { version = "0.10", features = ["std"] }
-tari_script = { version = "6.3.0-pre.6" }
+tari_script = { version = "6.3.0" }
 tari_sidechain = { version = "9.0" }
-tari_transaction_components = { version = "6.3.0-pre.6" }
-minotari_app_grpc = { version = "6.3.0-pre.6", default-features = false }
-tari_node_components = { version = "6.3.0-pre.6" }
+tari_transaction_components = { version = "6.3.0" }
+minotari_app_grpc = { version = "6.3.0", default-features = false }
+tari_node_components = { version = "6.3.0" }
 minotari-scanning = { path = "minotari-scanning", version = "0.6.0", default-features = false }
 
 [profile.release]
