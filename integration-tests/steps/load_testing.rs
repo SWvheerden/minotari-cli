@@ -21,7 +21,7 @@ use tari_transaction_components::key_manager::KeyManager;
 use tari_transaction_components::key_manager::wallet_types::WalletType;
 use tari_transaction_components::offline_signing::models::PrepareOneSidedTransactionForSigningResult;
 use tari_transaction_components::offline_signing::models::TransactionResult;
-use tari_transaction_components::offline_signing::sign_locked_transaction;
+use tari_transaction_components::offline_signing::{PayloadKeyPolicy, sign_locked_transaction};
 
 // =============================
 // Helpers
@@ -103,7 +103,13 @@ async fn send_one_transaction(world: &mut MinotariWorld, amount: u64, tx_index: 
             return false;
         },
     };
-    let signed = match sign_locked_transaction(&key_manager, consensus_constants, LocalNet, confirmed) {
+    let signed = match sign_locked_transaction(
+        &key_manager,
+        consensus_constants,
+        LocalNet,
+        confirmed,
+        &PayloadKeyPolicy::default(),
+    ) {
         Ok(r) => r,
         Err(e) => {
             println!("Load tx {} signing failed: {}", tx_index, e);

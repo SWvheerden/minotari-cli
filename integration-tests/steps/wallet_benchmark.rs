@@ -13,7 +13,7 @@ use tari_transaction_components::consensus::ConsensusConstantsBuilder;
 use tari_transaction_components::key_manager::KeyManager;
 use tari_transaction_components::offline_signing::models::PrepareOneSidedTransactionForSigningResult;
 use tari_transaction_components::offline_signing::models::TransactionResult;
-use tari_transaction_components::offline_signing::sign_locked_transaction;
+use tari_transaction_components::offline_signing::{PayloadKeyPolicy, sign_locked_transaction};
 
 // =============================
 // Benchmark Steps
@@ -156,14 +156,19 @@ async fn send_transactions(world: &mut MinotariWorld, transactions: String) {
                     continue;
                 },
             };
-            let signed_result =
-                match sign_locked_transaction(&key_manager, consensus_constants.clone(), LocalNet, confirmed) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        println!("Transaction {} signing failed: {}", i, e);
-                        continue;
-                    },
-                };
+            let signed_result = match sign_locked_transaction(
+                &key_manager,
+                consensus_constants.clone(),
+                LocalNet,
+                confirmed,
+                &PayloadKeyPolicy::default(),
+            ) {
+                Ok(result) => result,
+                Err(e) => {
+                    println!("Transaction {} signing failed: {}", i, e);
+                    continue;
+                },
+            };
 
             // Step 3: Submit the signed transaction to the base node
             let transaction = signed_result.signed_transaction.transaction;

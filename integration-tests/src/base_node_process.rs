@@ -37,11 +37,10 @@ use std::{
 
 use minotari_app_utilities::identity_management::save_as_json;
 use minotari_node::{BaseNodeConfig, GrpcMethod, MetricsConfig, run_base_node};
-use minotari_node_grpc_client::BaseNodeGrpcClient;
+use minotari_node_grpc_client::{BaseNodeGrpcClient, GrpcClientConfig};
 use rand::RngExt;
 use tari_common::configuration::Network;
 use tari_common::{
-    MAX_GRPC_MESSAGE_SIZE,
     configuration::{CommonConfig, MultiaddrList},
     network_check::set_network_if_choice_valid,
 };
@@ -52,7 +51,6 @@ use tari_comms_dht::DhtConfig;
 use tari_p2p::{PeerSeedsConfig, TransportType, auto_update::AutoUpdateConfig};
 use tari_shutdown::Shutdown;
 use tokio::task;
-use tonic::transport::Channel;
 
 /// A running base node process
 #[derive(Clone)]
@@ -90,13 +88,12 @@ impl Debug for BaseNodeProcess {
 
 impl BaseNodeProcess {
     /// Get a GRPC client to this base node
-    pub async fn get_grpc_client(&self) -> anyhow::Result<BaseNodeGrpcClient<Channel>> {
-        Ok(
-            BaseNodeGrpcClient::connect(format!("http://127.0.0.1:{}", self.grpc_port))
-                .await?
-                .max_encoding_message_size(MAX_GRPC_MESSAGE_SIZE)
-                .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE),
+    pub async fn get_grpc_client(&self) -> anyhow::Result<BaseNodeGrpcClient> {
+        Ok(BaseNodeGrpcClient::connect(
+            &format!("http://127.0.0.1:{}", self.grpc_port),
+            &GrpcClientConfig::default(),
         )
+        .await?)
     }
 
     /// Get the current chain tip height

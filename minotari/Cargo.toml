@@ -30,6 +30,7 @@ config = { version = "0.14.0", default-features = false, features = ["toml"] }
 hex = "0.4.3"
 hmac = "0.12.1"
 minotari-wallet-core = { path = "../minotari-wallet-core", version = "0.6.0", features = ["grpc", "utoipa"] }
+minotari-scanning = { workspace = true, default-features = false }
 log = { version = "0.4.29", features = ["kv"] }
 log4rs = { version = "1.4.0", features = ["yaml_format", "console_appender", "file_appender", "log_kv"] }
 rand = "0.8"

@@ -13,6 +13,7 @@ use std::{sync::RwLock, time::Duration};
 use crate::{
     BlockHeaderInfo,
     errors::{WalletError, WalletResult},
+    exclusive_spend::exclusively_spendable,
     scanning::{
         BlockScanResult, InProgressScan, ScanConfig, TipInfo, interface::BlockchainScanner, validate_mined_timestamp,
     },
@@ -217,11 +218,21 @@ where
         output: &TransactionOutput,
     ) -> WalletResult<Option<(WalletOutput, usize)>> {
         for (index, key_manager) in self.key_managers.iter().enumerate() {
-            if let Some((commitment_mask, value, memo, _provenance)) = key_manager.try_output_key_recovery(
+            if let Some((commitment_mask, value, memo, provenance)) = key_manager.try_output_key_recovery(
                 &output.commitment,
                 &output.encrypted_data,
                 &output.sender_offset_public_key,
             )? {
+                if exclusively_spendable(
+                    output.features.output_type,
+                    &output.script,
+                    &output.covenant,
+                    provenance.into(),
+                )
+                .is_err()
+                {
+                    return Ok(None);
+                }
                 return WalletOutput::new_imported(value, commitment_mask, memo, output.clone(), key_manager)
                     .map_or_else(|_| Ok(None), |wallet_output| Ok(Some((wallet_output, index))));
             }
@@ -905,5 +916,118 @@ mod tests {
             parse_accumulated_difficulty(&padded).unwrap(),
             primitive_types::U512::MAX.to_string()
         );
+    }
+
+    mod recoverable_output {
+        use std::time::Duration;
+
+        use tari_script::{TariScript, push_pubkey_script, script};
+        use tari_transaction_components::{
+            MicroMinotari, covenant,
+            key_manager::{KeyManager, SecretTransactionKeyManagerInterface, TransactionKeyManagerInterface},
+            test_helpers::{TestParams, create_wallet_output_with_data},
+            transaction_components::{
+                EncryptedData, MemoField, OutputFeatures, OutputType, TransactionOutput, covenants::Covenant,
+                one_sided::public_key_to_output_encryption_key,
+            },
+        };
+        use tonic::transport::Channel;
+
+        use super::super::{GrpcBlockchainScanner, InProgressScan, tari_rpc};
+
+        fn scanner(key_manager: KeyManager) -> GrpcBlockchainScanner<KeyManager> {
+            // Never connected: the check reads no chain data
+            let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+            GrpcBlockchainScanner {
+                client: tari_rpc::base_node_client::BaseNodeClient::new(channel),
+                timeout: Duration::from_secs(1),
+                key_managers: vec![key_manager],
+                current_in_progress: InProgressScan::new_empty(),
+                number_processing_threads: 1,
+            }
+        }
+
+        /// An output paid to the wallet by someone else: its encrypted data opens with the Diffie-Hellman key of the
+        /// wallet's view key and the sender's offset key, not with the wallet's own view key.
+        fn received(
+            key_manager: &KeyManager,
+            output_type: OutputType,
+            script: TariScript,
+            covenant: Covenant,
+        ) -> TransactionOutput {
+            let value = MicroMinotari(10_000);
+            let wallet_output = create_wallet_output_with_data(
+                script.clone(),
+                OutputFeatures::default(),
+                &TestParams::new(key_manager),
+                value,
+                key_manager,
+            )
+            .unwrap();
+            let mask = key_manager
+                .get_private_key(wallet_output.commitment_mask_key_id())
+                .unwrap();
+            // Only the public half takes part in the Diffie-Hellman key the wallet derives
+            let sender_offset_public_key = key_manager.get_random_key(None, None).unwrap().pub_key;
+            let shared_secret = key_manager
+                .get_diffie_hellman_shared_secret(&key_manager.get_view_key().key_id, &sender_offset_public_key)
+                .unwrap();
+            let output = wallet_output.to_transaction_output().unwrap();
+            let encrypted_data = EncryptedData::encrypt_data(
+                &public_key_to_output_encryption_key(&shared_secret).unwrap(),
+                &output.commitment,
+                value,
+                &mask,
+                MemoField::new_empty(),
+            )
+            .unwrap();
+            TransactionOutput {
+                features: OutputFeatures {
+                    output_type,
+                    ..Default::default()
+                },
+                script,
+                covenant,
+                encrypted_data,
+                sender_offset_public_key,
+                ..output
+            }
+        }
+
+        #[tokio::test]
+        async fn a_received_output_the_wallet_cannot_spend_alone_is_not_recovered() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let to_spend_key = || push_pubkey_script(&key_manager.get_spend_key().pub_key);
+            let outputs = [
+                received(&key_manager, OutputType::Standard, to_spend_key(), Covenant::default()),
+                // The sender of a Nop output knows its mask and can spend it back
+                received(
+                    &key_manager,
+                    OutputType::Standard,
+                    script!(Nop).unwrap(),
+                    Covenant::default(),
+                ),
+                received(&key_manager, OutputType::Burn, to_spend_key(), Covenant::default()),
+                received(
+                    &key_manager,
+                    OutputType::Standard,
+                    to_spend_key(),
+                    covenant!(identity()).unwrap(),
+                ),
+            ];
+            let scanner = scanner(key_manager);
+
+            let [payment, nop, burn, with_covenant] = outputs.map(|output| {
+                scanner
+                    .scan_for_recoverable_output(&output)
+                    .unwrap()
+                    .map(|(wallet_output, index)| (wallet_output.output_hash(), index, output.hash()))
+            });
+            let (recovered_hash, index, output_hash) = payment.expect("a payment to the wallet's key is recovered");
+            assert_eq!((recovered_hash, index), (output_hash, 0));
+            assert!(nop.is_none());
+            assert!(burn.is_none());
+            assert!(with_covenant.is_none());
+        }
     }
 }

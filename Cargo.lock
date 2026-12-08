@@ -1491,9 +1491,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -1628,7 +1628,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d162beedaa69905488a8da94f5ac3edb4dd4788b732fadb7bd120b2625c1976"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2295,9 +2295,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -3407,7 +3407,7 @@ dependencies = [
  "indexmap 1.9.3",
  "log",
  "minotari",
- "minotari_app_grpc 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "minotari_app_grpc 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "minotari_app_utilities",
  "minotari_node",
  "minotari_node_grpc_client",
@@ -3417,18 +3417,17 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "serial_test",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_common_sqlite",
- "tari_common_types 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_comms",
  "tari_comms_dht",
  "tari_p2p",
  "tari_shutdown",
- "tari_transaction_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_transaction_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_utilities",
  "tempfile",
  "tokio",
- "tonic 0.13.1",
 ]
 
 [[package]]
@@ -4061,6 +4060,7 @@ dependencies = [
  "hmac",
  "log",
  "log4rs",
+ "minotari-scanning",
  "minotari-wallet-core",
  "rand 0.8.5",
  "reqwest",
@@ -4070,12 +4070,12 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "subtle",
- "tari_common 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_common_types 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common_types 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_crypto",
- "tari_script 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_script 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_sidechain",
- "tari_transaction_components 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_transaction_components 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_utilities",
  "tempfile",
  "thiserror 2.0.21",
@@ -4100,7 +4100,7 @@ dependencies = [
  "getrandom 0.2.16",
  "js-sys",
  "log",
- "minotari_app_grpc 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "minotari_app_grpc 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "num_cpus",
  "primitive-types",
  "rayon",
@@ -4108,11 +4108,11 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
- "tari_common_types 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common_types 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_crypto",
- "tari_node_components 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_script 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_transaction_components 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_node_components 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_script 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_transaction_components 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_utilities",
  "thiserror 1.0.69",
  "tokio",
@@ -4145,11 +4145,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_rusqlite",
- "tari_common 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_common_types 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common_types 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_crypto",
- "tari_script 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_transaction_components 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_script 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_transaction_components 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_utilities",
  "tempfile",
  "thiserror 2.0.21",
@@ -4164,9 +4164,9 @@ dependencies = [
 
 [[package]]
 name = "minotari_app_grpc"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "004b705afe3b066b5cd617bf58e0b4f6f77cfecb11d87c86d5aae3e755e2578a"
+checksum = "6e7b90d32991c3fc090a5e04f6ba2291dc795ca8a20f30f2e40e8a15cf9f27db"
 dependencies = [
  "base64 0.22.1",
  "borsh",
@@ -4175,13 +4175,13 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "subtle",
- "tari_common_types 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common_types 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_crypto",
- "tari_max_size 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_node_components 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_script 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_max_size 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_node_components 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_script 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_sidechain",
- "tari_transaction_components 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_transaction_components 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_utilities",
  "thiserror 2.0.21",
  "tokio",
@@ -4192,8 +4192,8 @@ dependencies = [
 
 [[package]]
 name = "minotari_app_grpc"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "base64 0.22.1",
  "borsh",
@@ -4202,15 +4202,15 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "subtle",
- "tari_common_types 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_comms",
  "tari_core",
  "tari_crypto",
- "tari_max_size 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_node_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_script 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_max_size 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_node_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_script 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_sidechain",
- "tari_transaction_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_transaction_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_utilities",
  "thiserror 2.0.21",
  "tokio",
@@ -4221,8 +4221,8 @@ dependencies = [
 
 [[package]]
 name = "minotari_app_utilities"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "clap",
  "dialoguer",
@@ -4231,11 +4231,11 @@ dependencies = [
  "log",
  "rand 0.10.3",
  "serde",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_common_types 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_comms",
  "tari_crypto",
- "tari_features 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_features 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_p2p",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -4246,9 +4246,9 @@ dependencies = [
 
 [[package]]
 name = "minotari_ledger_wallet_common"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c787c28a79c2825c4cfe7b275a3fa5ab7e523e2c97295e7f75bbac55386d9a09"
+checksum = "a767c90b184e7022fa0804102992c6060b7f6614a73280faf8b46632e675f0fb"
 dependencies = [
  "borsh",
  "bs58",
@@ -4257,8 +4257,8 @@ dependencies = [
 
 [[package]]
 name = "minotari_ledger_wallet_common"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "borsh",
  "bs58",
@@ -4267,8 +4267,8 @@ dependencies = [
 
 [[package]]
 name = "minotari_node"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4293,7 +4293,7 @@ dependencies = [
  "log",
  "log4rs",
  "mimalloc",
- "minotari_app_grpc 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "minotari_app_grpc 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "minotari_app_utilities",
  "nom 7.1.3",
  "qrcode",
@@ -4302,21 +4302,21 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_common_types 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_comms",
  "tari_comms_dht",
  "tari_core",
- "tari_features 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_features 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_libtor",
  "tari_metrics",
- "tari_node_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_node_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_p2p",
- "tari_script 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_script 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_service_framework",
  "tari_shutdown",
  "tari_storage",
- "tari_transaction_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_transaction_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_utilities",
  "thiserror 2.0.21",
  "tokio",
@@ -4330,10 +4330,15 @@ dependencies = [
 
 [[package]]
 name = "minotari_node_grpc_client"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
- "minotari_app_grpc 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "log",
+ "minotari_app_grpc 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "thiserror 2.0.21",
+ "tonic 0.13.1",
 ]
 
 [[package]]
@@ -6079,8 +6084,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite_migration"
-version = "2.7.0"
-source = "git+https://github.com/xuxiaocheng0201/rusqlite_migration?rev=db851f4f6bf1152bbf46b0ae5ee1745916b52cc9#db851f4f6bf1152bbf46b0ae5ee1745916b52cc9"
+version = "2.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebdcf690caa87fbe286387def857714dd5582121df5bc1e985cbc8bba3bbb7b"
 dependencies = [
  "include_dir",
  "log",
@@ -6452,15 +6458,15 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.145"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "402a6f66d8c709116cf22f558eab210f5a50187f702eb4d7e5ef38d9a7f1c79c"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
- "ryu",
  "serde",
  "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -7177,7 +7183,7 @@ checksum = "66582d6709d2b7c49509a3c56a63fe1e893af16e86fb757ae60eac8d15a70903"
 dependencies = [
  "blake2 0.10.6",
  "byteorder",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "digest 0.10.7",
  "ff 0.14.0",
  "getrandom 0.4.2",
@@ -7193,9 +7199,9 @@ dependencies = [
 
 [[package]]
 name = "tari_common"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7073db1d7ba34ca0b8dbd33a27bd1baf28316a9308fd2cbad72b4def7fd4077"
+checksum = "a34a68421c893edbe883391719ad17efc05a3426a6207e92211bfaeba3b73867"
 dependencies = [
  "anyhow",
  "config",
@@ -7209,14 +7215,14 @@ dependencies = [
  "serde-saphyr",
  "serde-value",
  "serde_json",
- "tari_features 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_features 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tari_common"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "config",
@@ -7233,14 +7239,14 @@ dependencies = [
  "serde-value",
  "serde_json",
  "sha2",
- "tari_features 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_features 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tari_common_sqlite"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "diesel",
  "diesel_migrations",
@@ -7258,9 +7264,9 @@ dependencies = [
 
 [[package]]
 name = "tari_common_types"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fffb3accfcc4c0a414cec22ed00c3b2fab8c13401e45cf1117cad3c1292e20"
+checksum = "e113c9f0f05359dd3fe2608ce50d3c89712a6d2d2d4dc145a6ae0cf20f070873"
 dependencies = [
  "argon2 0.6.0",
  "base64 0.22.1",
@@ -7284,10 +7290,10 @@ dependencies = [
  "strum",
  "strum_macros",
  "subtle",
- "tari_common 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_crypto",
- "tari_hashing 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_max_size 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_hashing 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_max_size 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_sidechain",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -7297,8 +7303,8 @@ dependencies = [
 
 [[package]]
 name = "tari_common_types"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "argon2 0.6.0",
  "base64 0.22.1",
@@ -7322,10 +7328,10 @@ dependencies = [
  "strum",
  "strum_macros",
  "subtle",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_crypto",
- "tari_hashing 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_max_size 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_hashing 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_max_size 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_sidechain",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -7335,8 +7341,8 @@ dependencies = [
 
 [[package]]
 name = "tari_comms"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7364,7 +7370,7 @@ dependencies = [
  "serde_json",
  "sha3",
  "snow",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_common_sqlite",
  "tari_comms_rpc_macros",
  "tari_crypto",
@@ -7384,8 +7390,8 @@ dependencies = [
 
 [[package]]
 name = "tari_comms_dht"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "bitflags 2.10.0",
@@ -7401,7 +7407,7 @@ dependencies = [
  "prost 0.13.5",
  "rand 0.10.3",
  "serde",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_common_sqlite",
  "tari_comms",
  "tari_comms_rpc_macros",
@@ -7417,8 +7423,8 @@ dependencies = [
 
 [[package]]
 name = "tari_comms_rpc_macros"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7427,8 +7433,8 @@ dependencies = [
 
 [[package]]
 name = "tari_core"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7459,26 +7465,26 @@ dependencies = [
  "sha3",
  "strum_macros",
  "tari-tiny-keccak",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_common_sqlite",
- "tari_common_types 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_comms",
  "tari_comms_dht",
  "tari_comms_rpc_macros",
  "tari_crypto",
- "tari_features 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_hashing 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_max_size 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_mmr 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_node_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_features 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_hashing 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_max_size 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_mmr 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_node_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_p2p",
- "tari_script 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_script 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_service_framework",
  "tari_shutdown",
  "tari_sidechain",
  "tari_storage",
  "tari_test_utils",
- "tari_transaction_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_transaction_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_utilities",
  "thiserror 2.0.21",
  "tokio",
@@ -7494,7 +7500,7 @@ checksum = "6bf61b07686b111eff5bf2e4509cc49dbbf9745c85697db864ae135970f3d09d"
 dependencies = [
  "blake2 0.10.6",
  "borsh",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "digest 0.10.7",
  "log",
  "rand_chacha 0.10.0",
@@ -7510,20 +7516,20 @@ dependencies = [
 
 [[package]]
 name = "tari_features"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a217f66d31bb0e8bedc222f2024ac2f2bb201b8eb324259d731551f7cb42e88"
+checksum = "87e94fda79ddac27801d636f35077a1085f0014b1c64c9f0371b1fc03feb9655"
 
 [[package]]
 name = "tari_features"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 
 [[package]]
 name = "tari_hashing"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4643652e99b0e89691e1259a453fb0eb168e47a7c41beef1b71ba4a41326c12"
+checksum = "fa17d7a27a372897c61557ec9fd0af5dd24dda82894975270b7c3e2f3dac118d"
 dependencies = [
  "blake2 0.10.6",
  "borsh",
@@ -7535,8 +7541,8 @@ dependencies = [
 
 [[package]]
 name = "tari_hashing"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "blake2 0.10.6",
  "borsh",
@@ -7562,14 +7568,14 @@ dependencies = [
 
 [[package]]
 name = "tari_libtor"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "derivative",
  "log",
  "rand 0.10.3",
  "tari-libtor-core",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_p2p",
  "tor-hash-passwd",
  "zeroize",
@@ -7577,9 +7583,9 @@ dependencies = [
 
 [[package]]
 name = "tari_max_size"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "783c85e7f18f44ea101f1ccac6ee0487bf066c1426fb6f27b44bd4d56bfd5f6b"
+checksum = "67ad1464175fc90699f2e4537da490a2842249979b547c27ee8cb5a17eb6cb40"
 dependencies = [
  "borsh",
  "integer-encoding",
@@ -7590,8 +7596,8 @@ dependencies = [
 
 [[package]]
 name = "tari_max_size"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "borsh",
  "integer-encoding",
@@ -7614,8 +7620,8 @@ dependencies = [
 
 [[package]]
 name = "tari_metrics"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "futures",
@@ -7630,9 +7636,9 @@ dependencies = [
 
 [[package]]
 name = "tari_mmr"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d6eef8a58de309325a08d65dd86c60f9f4052baf67c6ed588534c74bf0838a9"
+checksum = "18155e3babaf31919f3d372de734140decaaa546d94e4131b3da7af698253241"
 dependencies = [
  "borsh",
  "digest 0.10.7",
@@ -7644,8 +7650,8 @@ dependencies = [
 
 [[package]]
 name = "tari_mmr"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "borsh",
  "digest 0.10.7",
@@ -7657,9 +7663,9 @@ dependencies = [
 
 [[package]]
 name = "tari_node_components"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5ec8350c2052daae4a9025b63b5f80bc578219bac0fd5f49589bde3ee1d9e02"
+checksum = "ff4e2ea74812d6e2e3e71258de444b21a8b5be48000d328db5e5463dc1292f16"
 dependencies = [
  "blake2 0.10.6",
  "borsh",
@@ -7669,17 +7675,17 @@ dependencies = [
  "js-sys",
  "primitive-types",
  "serde",
- "tari_common_types 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_hashing 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_transaction_components 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common_types 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_hashing 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_transaction_components 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_utilities",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tari_node_components"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "blake2 0.10.6",
  "borsh",
@@ -7689,17 +7695,17 @@ dependencies = [
  "js-sys",
  "primitive-types",
  "serde",
- "tari_common_types 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_hashing 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_transaction_components 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_hashing 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_transaction_components 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_utilities",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tari_p2p"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "futures",
@@ -7712,7 +7718,7 @@ dependencies = [
  "reqwest",
  "semver",
  "serde",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_common_sqlite",
  "tari_comms",
  "tari_comms_dht",
@@ -7728,9 +7734,9 @@ dependencies = [
 
 [[package]]
 name = "tari_script"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9633c04511c57263c57caad086c823464a7c9492a44907690f0db1388d4a0f3e"
+checksum = "6434db4d0446ab6b143735798ebac255814c8ea12c09fe25f9d7b7fc6b2e8558"
 dependencies = [
  "blake2 0.10.6",
  "borsh",
@@ -7740,15 +7746,15 @@ dependencies = [
  "sha2",
  "sha3",
  "tari_crypto",
- "tari_max_size 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_max_size 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_utilities",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tari_script"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "blake2 0.10.6",
  "borsh",
@@ -7758,15 +7764,15 @@ dependencies = [
  "sha2",
  "sha3",
  "tari_crypto",
- "tari_max_size 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_max_size 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_utilities",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tari_service_framework"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7780,8 +7786,8 @@ dependencies = [
 
 [[package]]
 name = "tari_shutdown"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "futures",
 ]
@@ -7806,8 +7812,8 @@ dependencies = [
 
 [[package]]
 name = "tari_storage"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "bincode",
  "lmdb-zero",
@@ -7818,8 +7824,8 @@ dependencies = [
 
 [[package]]
 name = "tari_test_utils"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "futures",
  "rand 0.10.3",
@@ -7830,9 +7836,9 @@ dependencies = [
 
 [[package]]
 name = "tari_transaction_components"
-version = "6.3.0-pre.5"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be4b94c25fd427c70a89d05990adecf39fe1a5eeff1488ebf6d55ff1144123a3"
+checksum = "d01ecd9de37332ad01598ccc37abdb80236b243bb8278a019a79578279006bdc"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7846,7 +7852,7 @@ dependencies = [
  "digest 0.10.7",
  "integer-encoding",
  "log",
- "minotari_ledger_wallet_common 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "minotari_ledger_wallet_common 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "newtype-ops",
  "num-derive 0.4.2",
  "num-format",
@@ -7859,13 +7865,13 @@ dependencies = [
  "serde_repr",
  "serde_valid",
  "strum_macros",
- "tari_common 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_common_types 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_common_types 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_crypto",
- "tari_hashing 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_max_size 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_mmr 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "tari_script 6.3.0-pre.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_hashing 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_max_size 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_mmr 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tari_script 6.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tari_sidechain",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -7876,8 +7882,8 @@ dependencies = [
 
 [[package]]
 name = "tari_transaction_components"
-version = "6.3.0-pre.5"
-source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5#a55d91133c51667b66a40034fd7252abaffdf83a"
+version = "6.3.0"
+source = "git+https://github.com/tari-project/tari.git?tag=v6.3.0#c0055e8d9666baf89da380e95a93dc9a852e0b38"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7891,7 +7897,7 @@ dependencies = [
  "digest 0.10.7",
  "integer-encoding",
  "log",
- "minotari_ledger_wallet_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "minotari_ledger_wallet_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "newtype-ops",
  "num-derive 0.4.2",
  "num-format",
@@ -7904,13 +7910,13 @@ dependencies = [
  "serde_repr",
  "serde_valid",
  "strum_macros",
- "tari_common 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_common_types 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_common 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_common_types 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_crypto",
- "tari_hashing 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_max_size 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_mmr 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
- "tari_script 6.3.0-pre.5 (git+https://github.com/tari-project/tari.git?tag=v6.3.0-pre.5)",
+ "tari_hashing 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_max_size 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_mmr 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
+ "tari_script 6.3.0 (git+https://github.com/tari-project/tari.git?tag=v6.3.0)",
  "tari_sidechain",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -8669,14 +8675,15 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.7"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08bc136a29a3d1758e07a9cca267be308aeebf5cfd5a10f3f67ab2097683ef5b"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -9741,6 +9748,12 @@ name = "zlib-rs"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f06ae92f42f5e5c42443fd094f245eb656abf56dd7cce9b8b263236565e00f2"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zopfli"

@@ -115,7 +115,9 @@ use crate::{
             TransactionInput, TransactionSource,
         },
         fee_estimator::{estimated_output_size_for_recipients, one_sided_output_sizes},
-        fund_locker::{check_replay_allowed, lock_expiry_at, validate_fee_per_gram},
+        fund_locker::{
+            ExclusiveSpendCheckPending, check_replay_allowed, lock_expiry_at, payload_lifetime, validate_fee_per_gram,
+        },
         idempotency::{
             IdempotencyBinding, IdempotencyConflict, IdempotencyOperation, RequestFingerprint, loggable_error,
         },
@@ -504,6 +506,14 @@ impl TransactionSender {
             check_replay_allowed(&record, &binding, &key)?;
             processed_transaction.reservation = Reservation::Replayed;
             return Ok(record.id);
+        }
+
+        // As in `FundLocker`: selection must not see an output stored before the exclusive-spend check ran
+        if !db::is_exclusive_spend_checked(&transaction, self.account.id)? {
+            return Err(ExclusiveSpendCheckPending {
+                account_id: self.account.id,
+            }
+            .into());
         }
 
         let utxo_selection = self.create_utxo_selection(&transaction, processed_transaction)?;
@@ -895,6 +905,7 @@ impl TransactionSender {
                 &payment_recipients,
                 main_payment_id,
                 sender_address,
+                db::pending_transaction_expiry(&connection, processed_transaction.id())?.map(payload_lifetime),
             )
             .map_err(map_change_required_error)?;
 
@@ -1806,6 +1817,40 @@ mod tests {
     }
 
     #[test]
+    fn a_send_is_refused_until_the_stored_outputs_are_checked() {
+        let (pool, _temp) = setup_funded_wallet(3);
+        let sender = sender_for(&pool);
+        let set_checked = |checked: bool| {
+            pool.get()
+                .expect("conn")
+                .execute(
+                    "UPDATE accounts SET exclusive_spend_checked = :checked WHERE id = :id",
+                    named_params! { ":checked": checked, ":id": sender.account.id },
+                )
+                .expect("set checked");
+        };
+        // As an account stored before the check existed
+        set_checked(false);
+
+        let refused = reserve(&sender, &pool, "k", 1_000).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<ExclusiveSpendCheckPending>(),
+            Some(&ExclusiveSpendCheckPending {
+                account_id: sender.account.id
+            })
+        );
+        assert_eq!(pending_transaction_count(&pool), 0);
+        assert_eq!(locked_output_count(&pool), 0);
+
+        // Once the check has run (these fixture outputs are placeholders it cannot open, so its result is set
+        // directly) the send proceeds
+        set_checked(true);
+        reserve(&sender, &pool, "k", 1_000).expect("reservation after the check");
+        assert_eq!(pending_transaction_count(&pool), 1);
+        assert!(locked_output_count(&pool) > 0);
+    }
+
+    #[test]
     fn an_exact_retry_replays_the_original_reservation() {
         let (pool, _temp) = setup_funded_wallet(3);
         let sender = sender_for(&pool);
@@ -2608,6 +2653,8 @@ mod tests {
                 tx_id: prepared.tx_id,
             },
             request: prepared,
+            receipt: None,
+            payload_signature: None,
         };
         (sender, signed)
     }

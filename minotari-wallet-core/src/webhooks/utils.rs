@@ -25,6 +25,19 @@ pub fn trigger_webhook_with_balance(
         return Ok(());
     }
 
+    let payload_json = webhook_payload_with_balance(conn, account_id, event_id, event)?;
+    db::enqueue_webhook(conn, Some(event_id), &event_key, &payload_json, &config.url)?;
+
+    Ok(())
+}
+
+/// The webhook body for recorded event `event_id`, with the account's balance as it is now.
+pub fn webhook_payload_with_balance(
+    conn: &Connection,
+    account_id: i64,
+    event_id: i64,
+    event: &WalletEvent,
+) -> WalletDbResult<String> {
     let balance = db::get_balance(conn, account_id)?;
 
     let snapshot = WebhookBalanceSnapshot {
@@ -41,14 +54,10 @@ pub fn trigger_webhook_with_balance(
         data: event.event_type.clone(),
     };
 
-    let payload_json = serde_json::to_string(&payload).map_err(|e| {
+    serde_json::to_string(&payload).map_err(|e| {
         warn!("Failed to serialize webhook payload: {}", e);
         crate::db::WalletDbError::Unexpected(format!("Serialization error: {}", e))
-    })?;
-
-    db::enqueue_webhook(conn, Some(event_id), &payload.event_type, &payload_json, &config.url)?;
-
-    Ok(())
+    })
 }
 
 #[cfg(test)]

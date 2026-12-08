@@ -22,6 +22,8 @@ pub struct WebhookWorkerConfig {
     /// forge webhooks the receiver will accept as coming from this wallet.
     pub secret: Option<Zeroizing<String>>,
     pub send_only_event_types: Option<Vec<String>>,
+    /// Where webhooks queued without one (`db::enqueue_unaddressed_webhook`) are sent.
+    pub url: Option<String>,
 }
 
 pub struct WebhookWorker {
@@ -66,9 +68,18 @@ impl WebhookWorker {
 
     async fn process_batch(&self) -> Result<(), anyhow::Error> {
         let pool = self.db_pool.clone();
-        let items = tokio::task::spawn_blocking(move || {
+        let url = self.config.url.clone();
+        let send_only_event_types = self.config.send_only_event_types.clone();
+        let items = tokio::task::spawn_blocking(move || -> Result<_, anyhow::Error> {
             let conn = pool.get()?;
-            db::fetch_due_webhooks(&conn, BATCH_SIZE)
+            // Webhooks queued deep in the db layer, without the configuration, are addressed first
+            if let Some(url) = &url {
+                let addressed = db::address_unaddressed_webhooks(&conn, url, send_only_event_types.as_deref())?;
+                if addressed > 0 {
+                    debug!("Addressed {} queued webhooks", addressed);
+                }
+            }
+            Ok(db::fetch_due_webhooks(&conn, BATCH_SIZE)?)
         })
         .await??;
 
@@ -202,6 +213,7 @@ mod tests {
             enabled: true,
             secret: Some(Zeroizing::new(secret.to_string())),
             send_only_event_types: None,
+            url: None,
         };
         let worker = WebhookWorker::new(pool.clone(), config);
 
@@ -217,6 +229,50 @@ mod tests {
 
         assert_eq!(status_str, "success");
         assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_webhook_queued_without_a_url_is_delivered_to_the_configured_one() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/receive"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let temp_dir = tempdir().unwrap();
+        let pool = init_db(temp_dir.path().join("unaddressed_test.db")).unwrap();
+        let conn = pool.get().unwrap();
+        // As the revival guard queues it, deep in the db layer
+        conn.execute(
+            "INSERT INTO webhook_queue (event_id, event_type, payload, target_url, status) \
+             VALUES (NULL, 'OutputRolledBack', '{}', '', 'unaddressed')",
+            [],
+        )
+        .unwrap();
+        let webhook_id = conn.last_insert_rowid();
+
+        let worker = WebhookWorker::new(
+            pool.clone(),
+            WebhookWorkerConfig {
+                enabled: true,
+                secret: Some(Zeroizing::new("secret".to_string())),
+                send_only_event_types: None,
+                url: Some(format!("{}/receive", mock_server.uri())),
+            },
+        );
+        worker.process_batch().await.unwrap();
+
+        let (status, target_url): (String, String) = conn
+            .query_row(
+                "SELECT status, target_url FROM webhook_queue WHERE id = ?",
+                [webhook_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "success");
+        assert_eq!(target_url, format!("{}/receive", mock_server.uri()));
     }
 
     #[tokio::test]
@@ -240,6 +296,7 @@ mod tests {
                 enabled: true,
                 secret: Some(Zeroizing::new("secret".to_string())),
                 send_only_event_types: None,
+                url: None,
             },
         );
 

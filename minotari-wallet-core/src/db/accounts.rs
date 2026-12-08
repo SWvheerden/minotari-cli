@@ -37,6 +37,16 @@ pub fn micro_minotari_schema() -> Schema {
     )
 }
 
+/// Whether the one-time check of the account's stored outputs (`scan::check_stored_outputs`) has run. A new account
+/// has nothing stored, so it starts checked.
+pub fn is_exclusive_spend_checked(conn: &Connection, account_id: i64) -> WalletDbResult<bool> {
+    Ok(conn.query_row(
+        "SELECT exclusive_spend_checked FROM accounts WHERE id = :account_id",
+        named_params! { ":account_id": account_id },
+        |row| row.get(0),
+    )?)
+}
+
 pub fn create_account(
     conn: &Connection,
     friendly_name: &str,
@@ -69,7 +79,8 @@ pub fn create_account(
             encrypted_wallet,
             cipher_nonce,
             salt,
-            birthday
+            birthday,
+            exclusive_spend_checked
         )
         VALUES (
             :name,
@@ -77,7 +88,8 @@ pub fn create_account(
             :enc_wallet,
             :nonce,
             :salt,
-            :birthday
+            :birthday,
+            1
         )
         "#,
         named_params! {

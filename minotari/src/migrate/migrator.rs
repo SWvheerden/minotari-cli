@@ -29,12 +29,13 @@
 //! All inserts happen inside a single SQLite transaction. If any step fails
 //! the whole thing rolls back, leaving the destination wallet untouched.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
-use log::{info, trace};
+use log::{info, trace, warn};
+use minotari_scanning::exclusive_spend::{SpendProvenance, exclusively_spendable, stored_output_exclusively_spendable};
 use rusqlite::{Connection, named_params};
 use tari_common_types::{seeds::cipher_seed::CipherSeed, tari_address::TariAddress, types::PrivateKey};
 use tari_transaction_components::MicroMinotari;
@@ -103,6 +104,10 @@ pub struct MigrationReport {
     /// Sum of unspent values read from the source wallet. Computed before
     /// any writes; lets the caller cross-check `net_balance()` matches.
     pub source_balance: MicroMinotari,
+    /// Value of the unspent source outputs left behind because this wallet
+    /// cannot spend them alone. Not part of `source_balance`, so
+    /// `balance_match` does not show it.
+    pub value_not_exclusively_spendable: MicroMinotari,
     /// True iff `net_balance() == source_balance`. Useful as a single
     /// migration health check, especially in `--dry-run` mode.
     pub balance_match: bool,
@@ -247,6 +252,13 @@ fn migrate_in_transaction(
             |r| r.get(0),
         )
         .context("Failed to look up newly-created account id")?;
+    // The outputs are checked below as they are taken on, so the one-time check of stored outputs must not run again
+    // and undo the exception for imported ones
+    tx.execute(
+        "UPDATE accounts SET exclusive_spend_checked = 1 WHERE id = ?1",
+        [account_id],
+    )
+    .context("Failed to mark the migrated account's outputs as checked")?;
 
     // 4b. Derive the view key once for output tx_id derivation. Using the
     //     scan path's `db::derive_output_tx_id` means a freshly-scanned wallet
@@ -260,6 +272,8 @@ fn migrate_in_transaction(
     // each output exactly once.
     let mut received_outputs_by_tx_id: HashMap<u64, Vec<MatchedOutput>> = HashMap::new();
     let mut spent_outputs_by_tx_id: HashMap<u64, Vec<MatchedOutput>> = HashMap::new();
+    // Transactions that received an output the new wallet does not take on as funds
+    let mut not_received_tx_ids: HashSet<u64> = HashSet::new();
 
     // 5. Outputs.
     for raw in outputs {
@@ -271,6 +285,58 @@ fn migrate_in_transaction(
             Some(c) => c,
         };
 
+        // The console wallet credited every output it could decrypt. One it has not spent is only taken on if this
+        // wallet can spend it alone. One it has spent is taken on with its spend, flagged so that nothing (a reorg
+        // removing the spend, a send releasing it) brings it back to the funds (see
+        // `db::invalidate_revived_flagged_outputs`).
+        // An output the user imported with its keys may keep a Nop script
+        let exclusive = if converted.imported {
+            let output = &converted.wallet_output;
+            Ok(exclusively_spendable(
+                output.features().output_type,
+                output.script(),
+                output.covenant(),
+                SpendProvenance::UserImport,
+            ))
+        } else {
+            stored_output_exclusively_spendable(&key_manager, &converted.wallet_output)
+        }
+        .map_err(|e| {
+            anyhow!(
+                "Failed to check whether output {} is spendable: {e}",
+                converted.output_hash
+            )
+        });
+        let not_exclusively_spendable = match exclusive {
+            // A spent output that cannot be checked is taken on as it is, as before, rather than failing the migration
+            Err(e) if converted.legacy_status.is_spent() => {
+                warn!(error:% = e; "Migration: a spent output cannot be checked; taking it on unflagged");
+                false
+            },
+            Err(e) => return Err(e),
+            Ok(Ok(())) => false,
+            Ok(Err(reason)) if converted.legacy_status.is_spent() => {
+                warn!(
+                    target: "audit",
+                    reason:% = reason;
+                    "Migration: flagging a spent output this wallet cannot spend alone"
+                );
+                true
+            },
+            Ok(Err(reason)) => {
+                warn!(
+                    target: "audit",
+                    reason:% = reason;
+                    "Migration: skipping an output this wallet cannot spend alone"
+                );
+                report.outputs_skipped = report.outputs_skipped.saturating_add(1);
+                report.value_not_exclusively_spendable =
+                    report.value_not_exclusively_spendable.saturating_add(converted.value);
+                not_received_tx_ids.extend(converted.received_in_tx_id);
+                continue;
+            },
+        };
+
         // Pre-track the unspent value as the source-of-truth balance BEFORE
         // any insert, so we can cross-check the imported balance below
         // regardless of any insert-side accounting bug.
@@ -279,6 +345,13 @@ fn migrate_in_transaction(
         }
 
         let inserted_id = insert_converted_output(tx, account_id, &converted, &view_key)?;
+        if not_exclusively_spendable {
+            tx.execute(
+                "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = ?1",
+                [inserted_id],
+            )
+            .context("Failed to flag a migrated output this wallet cannot spend alone")?;
+        }
         report.outputs_migrated = report.outputs_migrated.saturating_add(1);
 
         // Index for the displayed-transactions join in step 6.
@@ -346,6 +419,9 @@ fn migrate_in_transaction(
         let spent = spent_outputs_by_tx_id.remove(&tx_id).unwrap_or_default();
         let matched = MatchedOutputs { received, spent };
         let had_matched = !matched.is_empty();
+        if !had_matched && not_received_tx_ids.contains(&tx_id) {
+            continue;
+        }
 
         let converted = convert_transaction(raw_tx, account_id, &matched)?;
         // Hard-fail rather than skip: a partial transaction history is worse

@@ -22,7 +22,8 @@ use rand::RngCore;
 use rusqlite::{Connection, params};
 use tari_common_types::seeds::cipher_seed::CipherSeed;
 use tari_crypto::{hash_domain, hashing::DomainSeparatedHasher};
-use tari_utilities::hex::Hex;
+use tari_transaction_components::transaction_components::WalletOutput;
+use tari_utilities::{ByteArray, hex::Hex};
 
 // Same domain identifier the runtime decrypt path uses; redeclared here so
 // this module is self-contained for tests that don't import the live one.
@@ -106,6 +107,54 @@ pub fn insert_test_completed_transaction(
             now,           // mined_timestamp
             vec![0u8; 32], // transaction_signature_nonce
             vec![0u8; 32], // transaction_signature_key
+        ],
+    )?;
+    Ok(())
+}
+
+/// Insert `output` as a mined `outputs` row with the console wallet's
+/// `status` integer, received in `received_in_tx_id`.
+pub fn insert_test_output(
+    db_path: &Path,
+    output: &WalletOutput,
+    status: i32,
+    received_in_tx_id: u64,
+    source: i32,
+) -> Result<(), anyhow::Error> {
+    let conn = Connection::open(db_path)?;
+    let signature = output.metadata_signature();
+    conn.execute(
+        "INSERT INTO outputs (
+            commitment, spending_key, value, output_type, maturity, status, hash, script, input_data,
+            script_private_key, sender_offset_public_key, metadata_signature_ephemeral_commitment,
+            metadata_signature_ephemeral_pubkey, metadata_signature_u_a, metadata_signature_u_x,
+            metadata_signature_u_y, mined_height, mined_in_block, received_in_tx_id, features_json, covenant,
+            mined_timestamp, encrypted_data, minimum_value_promise, payment_id, source
+        ) VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 100, ?15, ?16, ?17, ?18, ?19,
+            ?20, 0, ?21, ?22)",
+        params![
+            output.commitment().as_bytes(),
+            output.commitment_mask_key_id().to_string(),
+            output.value().as_u64() as i64,
+            status,
+            output.output_hash().as_slice(),
+            output.script().to_bytes(),
+            output.input_data().to_bytes(),
+            output.script_key_id().to_string(),
+            output.sender_offset_public_key().as_bytes(),
+            signature.ephemeral_commitment().as_bytes(),
+            signature.ephemeral_pubkey().as_bytes(),
+            signature.u_a().as_bytes(),
+            signature.u_x().as_bytes(),
+            signature.u_y().as_bytes(),
+            vec![1u8; 32],
+            received_in_tx_id as i64,
+            serde_json::to_string(output.features())?,
+            output.covenant().to_bytes(),
+            chrono::Utc::now().naive_utc(),
+            output.encrypted_data().to_byte_vec(),
+            output.payment_id().to_bytes(),
+            source,
         ],
     )?;
     Ok(())

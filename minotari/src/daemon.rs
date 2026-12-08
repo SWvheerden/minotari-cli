@@ -178,6 +178,7 @@ impl Daemon {
             enabled: webhook_url.is_some() && webhook_secret.is_some(),
             secret: webhook_secret.map(Zeroizing::new),
             send_only_event_types: send_only_event_types.clone(),
+            url: webhook_url.clone(),
         };
         let webhook_trigger_config = webhook_url.map(|url| WebhookTriggerConfig {
             url,
@@ -224,6 +225,18 @@ impl Daemon {
         let (shutdown_tx, _) = broadcast::channel(1);
 
         let db_pool = db::init_db(self.database_file.clone())?;
+        {
+            // Before the API serves a balance, fee estimate or send
+            let mut conn = db_pool.get().map_err(|e| ScanError::DbError(e.into()))?;
+            for account in db::get_accounts(&conn, None)? {
+                crate::check_stored_outputs(
+                    &mut conn,
+                    &account,
+                    &self.password,
+                    self.webhook_trigger_config.as_ref(),
+                )?;
+            }
+        }
 
         let unlocker = TransactionUnlocker::new(db_pool.clone());
         let unlocker_task_handle = unlocker.run(shutdown_tx.subscribe());

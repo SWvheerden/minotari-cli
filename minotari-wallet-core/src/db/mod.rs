@@ -66,6 +66,7 @@ mod accounts;
 pub(crate) use accounts::WALLET_PARSES;
 pub use accounts::{
     AccountBalance, AccountRow, change_passphrase, create_account, get_account_by_name, get_accounts, get_balance,
+    is_exclusive_spend_checked,
 };
 pub(crate) use accounts::{delete_account, update_account_name};
 
@@ -78,19 +79,20 @@ pub use scanned_tip_blocks::{
 
 mod outputs;
 pub use outputs::{
-    ChangeOutputToRevert, DbOutput, DbWalletOutput, OutputInstance, UnresolvedSpentOutput, clear_dead_lock,
-    confirm_unconfirmed_change_output, derive_output_tx_id, fetch_outputs_by_lock_request_id, fetch_unspent_outputs,
-    get_active_burn_outputs, get_active_outputs_from_height, get_change_output_hash_for_request, get_output_by_id,
-    get_output_hashes_mined_in_block, get_output_hashes_spent_in_block, get_output_info_by_hash_for_account,
-    get_output_instances_for_account, get_output_lock_request_id, get_output_spend, get_output_totals_for_account,
-    get_total_unspent_balance, get_unconfirmed_outputs, get_unresolved_spent_unconfirmed_outputs,
-    get_unspent_copy_block, insert_output, insert_spent_output_if_not_exists, insert_unconfirmed_change_output,
-    is_lock_holder_live, lock_output, mark_change_output_rejected, mark_output_confirmed, record_spender_of_inputs,
-    relock_inputs_for_revived_send, resolve_spent_unconfirmed_with_inputs, resolve_spent_unconfirmed_with_newer_copy,
-    restore_change_of_rejected_send, revert_change_outputs_from_height, revert_rejected_change_output,
-    soft_delete_outputs_from_height, soft_delete_unconfirmed_change_output, unlock_outputs_for_request,
-    unlock_outputs_for_request as unlock_outputs_for_pending_transaction, unsettle_spent_outputs_without_input,
-    update_output_status,
+    ChangeOutputToRevert, DbOutput, DbWalletOutput, NOT_EXCLUSIVE_REASON, OutputInstance, UnresolvedSpentOutput,
+    clear_dead_lock, confirm_unconfirmed_change_output, derive_output_tx_id, fetch_outputs_by_lock_request_id,
+    fetch_unspent_outputs, get_active_burn_outputs, get_active_outputs_from_height, get_change_output_hash_for_request,
+    get_output_by_id, get_output_hashes_mined_in_block, get_output_hashes_spent_in_block,
+    get_output_info_by_hash_for_account, get_output_instances_for_account, get_output_lock_request_id,
+    get_output_spend, get_output_totals_for_account, get_total_unspent_balance, get_unconfirmed_outputs,
+    get_unresolved_spent_unconfirmed_outputs, get_unspent_copy_block, insert_output, insert_spent_output_if_not_exists,
+    insert_unconfirmed_change_output, invalidate_output, invalidate_revived_flagged_outputs, is_lock_holder_live,
+    lock_output, mark_change_output_rejected, mark_output_confirmed, record_spender_of_inputs,
+    reject_history_of_invalid_outputs, relock_inputs_for_revived_send, resolve_spent_unconfirmed_with_inputs,
+    resolve_spent_unconfirmed_with_newer_copy, restore_change_of_rejected_send, revert_change_outputs_from_height,
+    revert_rejected_change_output, soft_delete_outputs_from_height, soft_delete_unconfirmed_change_output,
+    unlock_outputs_for_request, unlock_outputs_for_request as unlock_outputs_for_pending_transaction,
+    unsettle_spent_outputs_without_input, update_output_status,
 };
 
 mod pending_transactions;
@@ -99,7 +101,8 @@ pub use pending_transactions::{
     check_if_transaction_is_expired_by_idempotency_key, claim_pending_transaction_for_broadcast,
     create_pending_transaction, expire_and_unlock_pending_transaction, find_expired_pending_transactions,
     find_pending_transaction_by_idempotency_key, find_pending_transaction_record_by_idempotency_key,
-    locked_funds_for_pending_transaction, update_pending_transaction_status, update_pending_transaction_status_if,
+    locked_funds_for_pending_transaction, pending_transaction_expiry, update_pending_transaction_status,
+    update_pending_transaction_status_if,
 };
 
 mod completed_transactions;
@@ -118,7 +121,10 @@ mod events;
 pub use events::{DbWalletEvent, get_events_by_account_id, insert_wallet_event};
 
 mod webhooks;
-pub use webhooks::{delete_webhooks_older_than, enqueue_webhook, fetch_due_webhooks, update_webhook_status};
+pub use webhooks::{
+    UNADDRESSED_STATUS, address_unaddressed_webhooks, delete_webhooks_older_than, enqueue_unaddressed_webhook,
+    enqueue_webhook, fetch_due_webhooks, update_webhook_status,
+};
 
 mod balance_changes;
 pub use balance_changes::{
@@ -152,9 +158,9 @@ pub use displayed_transactions::{
     get_displayed_transactions_excluding_reorged, get_displayed_transactions_from_height,
     get_displayed_transactions_needing_confirmation_update, get_displayed_transactions_paginated,
     insert_displayed_transaction, mark_displayed_transaction_rejected, mark_displayed_transactions_reorganized,
-    mark_displayed_transactions_reorganized_and_return, reset_displayed_transaction_to_pending,
-    update_displayed_transaction_confirmations, update_displayed_transaction_mined,
-    update_displayed_transaction_status,
+    mark_displayed_transactions_reorganized_and_return, receiving_displayed_transactions,
+    reset_displayed_transaction_to_pending, update_displayed_transaction_confirmations,
+    update_displayed_transaction_mined, update_displayed_transaction_status,
 };
 
 const DB_POOL_SIZE: u32 = 5;
@@ -292,13 +298,11 @@ mod tests {
     use crate::models::OutputStatus;
     use crate::transactions::{DisplayedTransactionBuilder, TransactionOutput, TransactionSource};
     use rusqlite::named_params;
-    use tari_common_types::seeds::cipher_seed::CipherSeed;
     use tari_common_types::types::FixedHash;
     use tari_common_types::types::{ComAndPubSignature, CompressedPublicKey};
     use tari_script::{ExecutionStack, TariScript};
     use tari_transaction_components::MicroMinotari;
     use tari_transaction_components::key_manager::TariKeyId;
-    use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
     use tari_transaction_components::transaction_components::{
         EncryptedData, MemoField, OutputFeatures, OutputType, TransactionOutputVersion, WalletOutput,
         covenants::Covenant,
@@ -436,8 +440,13 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         MIGRATIONS.to_version(&mut conn, 36).unwrap();
 
-        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
-        create_account(&conn, "default", &wallet, "password").unwrap();
+        // `create_account` writes columns added by later migrations; only the id is needed here
+        conn.execute(
+            "INSERT INTO accounts (friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday) \
+             VALUES ('default', x'00', x'00', x'00', x'00', 0)",
+            [],
+        )
+        .unwrap();
         let account_id = get_account_by_name(&conn, "default").unwrap().unwrap().id;
 
         let burn_hash = FixedHash::from([0xab; 32]);

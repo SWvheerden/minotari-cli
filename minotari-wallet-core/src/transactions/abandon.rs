@@ -219,6 +219,7 @@ pub fn abandon_send(
     // Before the release, which soft-deletes an `UNCONFIRMED` change: the change
     // is kept, `REJECTED`, so the scan can still recognise the send by it.
     db::mark_change_output_rejected(&db_tx, &send.pending_tx_id)?;
+    // An input the wallet cannot spend alone is invalidated rather than handed back, which queues its own webhook
     db::unlock_outputs_for_request(&db_tx, &send.pending_tx_id)?;
     // An input a reorg un-spent (its spend record removed) is still marked
     // `SPENT`; it is not spent on chain, so it is handed back too.
@@ -231,6 +232,7 @@ pub fn abandon_send(
         "#,
         rusqlite::named_params! { ":req": send.pending_tx_id },
     )?;
+    db::invalidate_revived_flagged_outputs(&db_tx)?;
     let displayed_transaction = db::mark_displayed_transaction_rejected(&db_tx, tx_id)?;
 
     let mut event = WalletEvent {
@@ -613,6 +615,53 @@ mod tests {
         ));
         let stored = db::get_events_by_account_id(&conn, send.account_id, 10, 0).expect("events");
         assert!(stored.iter().any(|e| e.event_type == "TransactionRejected"));
+    }
+
+    #[test]
+    fn an_abandoned_sends_input_the_wallet_cannot_spend_alone_is_invalidated_not_released() {
+        let send = send_with_attempts(MAX_BROADCAST_ATTEMPTS);
+        let conn = send.pool.get().expect("conn");
+        // The exclusive-spend check flagged the input while the send held it
+        conn.execute(
+            "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = :id",
+            named_params! { ":id": send.input_id },
+        )
+        .expect("flag");
+        // A live send keeps it
+        assert!(db::invalidate_revived_flagged_outputs(&conn).expect("guard").is_empty());
+        drop(conn);
+
+        abandon_send(
+            &mut send.pool.get().expect("conn"),
+            send.account_id,
+            send.tx_id,
+            false,
+            false,
+            Some(&crate::webhooks::WebhookTriggerConfig {
+                url: "http://localhost/hook".to_string(),
+                send_only_event_types: None,
+            }),
+        )
+        .expect("abandon");
+
+        assert_eq!(input_row(&send), ("INVALID".to_string(), None));
+        let conn = send.pool.get().expect("conn");
+        // Each event's webhook is queued once: the guard's unaddressed, for the worker to address, the abandon's
+        // addressed
+        let queued: Vec<(String, String)> = conn
+            .prepare("SELECT event_type, status FROM webhook_queue ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            queued,
+            vec![
+                ("OutputRolledBack".to_string(), "unaddressed".to_string()),
+                ("TransactionRejected".to_string(), "pending".to_string()),
+            ]
+        );
     }
 
     #[test]

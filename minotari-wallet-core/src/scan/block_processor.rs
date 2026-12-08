@@ -1154,6 +1154,8 @@ impl<E: EventSender> BlockProcessor<E> {
             // Inputs of the send that were not spent in this block are still
             // locked to it; hand them back. Inputs spent here are already
             // `SPENT` and the change is already `REJECTED`, so neither is touched.
+            // An input the wallet cannot spend alone is invalidated rather than handed back, which queues its own
+            // webhook
             db::unlock_outputs_for_request(tx, request_id)?;
             if let Some(displayed) = db::mark_displayed_transaction_rejected(tx, completed.id)? {
                 rejected_displayed_transactions.push(displayed);

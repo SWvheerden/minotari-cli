@@ -23,7 +23,7 @@ use tari_transaction_components::{
 use crate::{
     db::AccountRow,
     transactions::{
-        fund_locker::FundLocker,
+        fund_locker::{FundLocker, payload_lifetime},
         idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint},
         input_selector::map_change_required_error,
     },
@@ -123,6 +123,7 @@ pub(crate) fn build_vn_pay_to_self_tx(
         &[payment_recipient],
         memo,
         sender_address,
+        locked_funds.expires_at.map(payload_lifetime),
     )
     .map_err(map_change_required_error)
 }

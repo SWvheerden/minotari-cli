@@ -49,7 +49,12 @@ pub struct ConvertedOutput {
     /// render with the correct icon and accounting.
     pub output_type: OutputType,
     pub lock_height: u64,
+    /// Supplied by the user together with its keys (`OutputSource::Imported`), rather than found by a scan.
+    pub imported: bool,
 }
+
+/// The console wallet's `OutputSource::Imported`. Earlier console wallets stored imports untagged.
+const CONSOLE_OUTPUT_SOURCE_IMPORTED: i32 = 14;
 
 /// The console wallet's `OutputStatus` enum, by integer value. We keep this
 /// local because the published `tari_common_types` does not expose it.
@@ -274,6 +279,7 @@ pub fn convert_output(row: &ConsoleOutputRow) -> Result<Option<ConvertedOutput>,
         legacy_status,
         output_type: decode_output_type(row.output_type),
         lock_height,
+        imported: row.source == CONSOLE_OUTPUT_SOURCE_IMPORTED,
     }))
 }
 

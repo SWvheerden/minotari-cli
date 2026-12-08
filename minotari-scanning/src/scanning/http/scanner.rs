@@ -17,12 +17,13 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use log::{debug, error, info, warn};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use reqwest::Client;
-use std::{sync::RwLock, time::Duration};
+use std::{collections::HashMap, sync::RwLock, time::Duration};
 use tari_common_types::types::FixedHash;
 use tari_node_components::blocks::Block;
 use tari_transaction_components::{
     key_manager::TransactionKeyManagerInterface,
     rpc::models::{BlockUtxoInfo, GetUtxosByBlockResponse, SyncUtxosByBlockResponseV0, SyncUtxosByBlockResponseV1},
+    transaction_components::TransactionOutput,
 };
 use tari_utilities::hex::Hex;
 use tokio::sync::mpsc;
@@ -437,12 +438,13 @@ where
         output: &ScanningOutputStruct,
     ) -> WalletResult<Option<IncompleteScannedOutput>> {
         for (index, key_manager) in self.key_managers.iter().enumerate() {
-            if let Some((commitment_mask, value, memo, _provenance)) = key_manager.try_output_key_recovery(
+            if let Some((commitment_mask, value, memo, provenance)) = key_manager.try_output_key_recovery(
                 &output.commitment,
                 &output.encrypted_data,
                 &output.sender_offset_public_key,
             )? {
-                let output = IncompleteScannedOutput::new(output, value, commitment_mask, memo, index)?;
+                let output =
+                    IncompleteScannedOutput::new(output, value, commitment_mask, memo, index, provenance.into())?;
                 return Ok(Some(output));
             }
         }
@@ -846,13 +848,11 @@ where
                                 return Ok(block);
                             }
                             let block_response = scanner.get_utxos_by_block(&block.block_hash.to_hex()).await?;
+                            let by_hash: HashMap<FixedHash, &TransactionOutput> =
+                                block_response.outputs.iter().map(|o| (o.hash(), o)).collect();
                             for output in &wallet_outputs {
-                                if let Some(index) = block_response
-                                    .outputs
-                                    .iter()
-                                    .position(|o| *o.encrypted_data() == output.encrypted_data)
-                                {
-                                    let tx_output = block_response.outputs.get(index).expect("should exist").clone();
+                                if let Some(tx_output) = by_hash.get(&output.output_hash) {
+                                    let tx_output = (*tx_output).clone();
                                     let output_hash = output.output_hash;
                                     let final_output_optional = output.to_wallet_output(
                                         tx_output,

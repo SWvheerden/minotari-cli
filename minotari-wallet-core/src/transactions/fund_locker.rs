@@ -29,8 +29,9 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use log::{error, info, warn};
 use rusqlite::Connection;
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 use tari_common::configuration::Network;
+use tari_transaction_components::offline_signing::MAX_PAYLOAD_LIFETIME;
 use tari_transaction_components::tari_amount::MicroMinotari;
 use tari_transaction_components::transaction_components::WalletOutput;
 use thiserror::Error;
@@ -116,6 +117,10 @@ pub struct LockFundsResult {
     #[serde(skip)]
     pub reservation_id: String,
 
+    /// When the reservation's lock expires; `None` if unknown. Not sent to clients.
+    #[serde(skip)]
+    pub expires_at: Option<DateTime<Utc>>,
+
     /// Whether this call took the reservation rather than replaying an
     /// existing one. Only then may the caller release it when the send fails
     /// (see `release_reservation`). Not sent to clients.
@@ -173,6 +178,17 @@ pub fn validate_seconds_to_lock(seconds_to_lock_utxos: u64) -> Result<(), Invali
     Ok(())
 }
 
+/// The account's outputs stored before this version have not been checked for ones the wallet cannot spend alone
+/// (see `scan::check_stored_outputs`), so none of them may be locked yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "The outputs of account {account_id} have not been checked yet for ones this wallet cannot spend alone. Run a \
+     scan, or a command that takes the wallet password, first."
+)]
+pub struct ExclusiveSpendCheckPending {
+    pub account_id: i64,
+}
+
 /// The lowest fee per gram the wallet sends with.
 ///
 /// A base node's mempool refuses a transaction whose total fee is below its
@@ -203,6 +219,18 @@ pub fn validate_fee_per_gram(fee_per_gram: MicroMinotari) -> Result<(), FeePerGr
         });
     }
     Ok(())
+}
+
+/// How long an offline-signing payload for inputs locked until `lock_expires_at` stays valid: until the lock
+/// expires, so the signer refuses it once the inputs may be taken by another send, and does not refuse it while they
+/// are still locked for it. Capped at the longest lifetime a signer accepts, so a lock longer than that must be signed
+/// within it.
+pub fn payload_lifetime(lock_expires_at: DateTime<Utc>) -> Duration {
+    lock_expires_at
+        .signed_duration_since(Utc::now())
+        .to_std()
+        .unwrap_or_default()
+        .min(MAX_PAYLOAD_LIFETIME)
 }
 
 /// Computes when a UTXO lock taken at `now` should expire.
@@ -592,6 +620,10 @@ impl FundLocker {
         if let Replay::Existing(response) = resolve_replay(&transaction, &idempotency, account_id)? {
             return Ok(*response);
         }
+        // Selection must not see an output stored before the exclusive-spend check ran
+        if !db::is_exclusive_spend_checked(&transaction, account_id)? {
+            return Err(ExclusiveSpendCheckPending { account_id }.into());
+        }
 
         let input_selector = InputSelector::new(account_id, confirmation_window);
         let (utxo_selection, send_all_skipped) = match selection {
@@ -674,6 +706,7 @@ impl FundLocker {
             fee_without_change: utxo_selection.fee_without_change,
             fee_with_change: utxo_selection.fee_with_change,
             reservation_id: pending_tx_id,
+            expires_at: Some(expires_at),
             created_reservation: true,
             send_all_skipped,
         })
@@ -874,6 +907,23 @@ mod tests {
             3600,
             100,
         )
+    }
+
+    /// The signer's payload must not expire while its inputs are still locked
+    /// for it, nor outlive the lock by more than the longest lifetime a signer accepts.
+    #[test]
+    fn a_payload_lives_as_long_as_its_lock_up_to_the_signer_limit() {
+        let (pool, account_id, _temp) = setup_test_env(3, 500_000);
+        let locked = lock_with(&pool, account_id, test_binding(Some("k"), 1)).expect("lock");
+        let lifetime = payload_lifetime(locked.expires_at.unwrap());
+        assert!(lifetime <= Duration::from_secs(3600) && lifetime > Duration::from_secs(3500));
+        // A replay is handed the same lock, so the same expiry
+        let replay = lock_with(&pool, account_id, test_binding(Some("k"), 1)).expect("replay");
+        assert_eq!(replay.expires_at, locked.expires_at);
+
+        let in_thirty_days = Utc::now() + TimeDelta::days(30);
+        assert_eq!(payload_lifetime(in_thirty_days), MAX_PAYLOAD_LIFETIME);
+        assert_eq!(payload_lifetime(Utc::now() - TimeDelta::hours(1)), Duration::ZERO);
     }
 
     /// Only the call that took a reservation is told its id, and releasing it

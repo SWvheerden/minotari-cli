@@ -21,6 +21,11 @@ pub enum OutputStatus {
     /// transaction, so it will never exist on chain. Never counted in any
     /// balance and never selected.
     Rejected,
+    /// Stored output this wallet cannot spend alone (a covenant, a type it does
+    /// not receive funds in, or a script the sender can also satisfy). Its
+    /// credit is reversed and the row soft-deleted, so it is never counted,
+    /// selected or matched to a spend.
+    Invalid,
 }
 
 impl std::fmt::Display for OutputStatus {
@@ -32,6 +37,7 @@ impl std::fmt::Display for OutputStatus {
             OutputStatus::SpentUnconfirmed => write!(f, "SPENT_UNCONFIRMED"),
             OutputStatus::Unconfirmed => write!(f, "UNCONFIRMED"),
             OutputStatus::Rejected => write!(f, "REJECTED"),
+            OutputStatus::Invalid => write!(f, "INVALID"),
         }
     }
 }
@@ -47,6 +53,7 @@ impl FromStr for OutputStatus {
             "SPENT_UNCONFIRMED" => Ok(OutputStatus::SpentUnconfirmed),
             "UNCONFIRMED" => Ok(OutputStatus::Unconfirmed),
             "REJECTED" => Ok(OutputStatus::Rejected),
+            "INVALID" => Ok(OutputStatus::Invalid),
             _ => Err(format!("Invalid OutputStatus: {}", s)),
         }
     }
@@ -65,6 +72,7 @@ mod tests {
             (OutputStatus::SpentUnconfirmed, "SPENT_UNCONFIRMED"),
             (OutputStatus::Unconfirmed, "UNCONFIRMED"),
             (OutputStatus::Rejected, "REJECTED"),
+            (OutputStatus::Invalid, "INVALID"),
         ];
         for (status, db_string) in all {
             assert_eq!(status.to_string(), db_string);

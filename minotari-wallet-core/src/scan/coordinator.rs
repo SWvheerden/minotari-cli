@@ -232,6 +232,12 @@ impl ScanCoordinator {
     ) -> Result<Option<AccountSyncTarget>, ScanError> {
         let key_manager = account.get_key_manager(password)?;
         let view_key = key_manager.get_private_view_key();
+        super::exclusive_spend_migration::invalidate_not_exclusively_spendable_outputs(
+            conn,
+            account.id,
+            &key_manager,
+            self.webhook_config.as_ref(),
+        )?;
         let reorg_result = unless_cancelled(
             cancel,
             reorg::handle_reorgs(scanner, conn, account.id, self.webhook_config.clone()),
@@ -1780,6 +1786,8 @@ impl ScanCoordinator {
                     confirmed_spent = confirmed_spent.saturating_add(1);
                 },
                 VerifyAction::MarkUnspent { output_id } => {
+                    // An output the wallet cannot spend alone is invalidated rather than made spendable, which
+                    // queues its own webhook
                     crate::db::update_output_status(&tx, *output_id, OutputStatus::Unspent)
                         .map_err(ScanError::DbError)?;
                     marked_unspent = marked_unspent.saturating_add(1);
@@ -1872,7 +1880,7 @@ mod tests {
     use tari_common_types::seeds::cipher_seed::CipherSeed;
     use tari_common_types::transaction::TxId;
     use tari_common_types::types::FixedHash;
-    use tari_script::script;
+    use tari_script::push_pubkey_script;
     use tari_transaction_components::MicroMinotari;
     use tari_transaction_components::key_manager::KeyManager;
     use tari_transaction_components::key_manager::TransactionKeyManagerInterface;
@@ -3096,7 +3104,7 @@ mod tests {
         let key_manager = account.get_key_manager("password").expect("key manager");
         let new_output = |value| {
             create_wallet_output_with_data(
-                script!(Nop).unwrap(),
+                push_pubkey_script(&key_manager.get_spend_key().pub_key),
                 OutputFeatures::default(),
                 &TestParams::new(&key_manager),
                 MicroMinotari(value),
@@ -3159,7 +3167,7 @@ mod tests {
         let account = account(&setup.pool);
         let key_manager = account.get_key_manager("password").expect("key manager");
         let received = create_wallet_output_with_data(
-            script!(Nop).unwrap(),
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
             OutputFeatures::default(),
             &TestParams::new(&key_manager),
             MicroMinotari(2_000_000),
@@ -3208,14 +3216,15 @@ mod tests {
         assert_eq!(tips, vec![forked_block_hash(1505)]);
     }
 
-    /// A wallet output, not keyed to any account in the test database.
+    /// A wallet output, not keyed to any account in the test database. Its script ends in a key, as every output
+    /// the wallet keeps as funds does.
     fn test_output(value: u64) -> tari_transaction_components::transaction_components::WalletOutput {
         let key_manager = KeyManager::new(WalletType::SeedWords(
             SeedWordsWallet::construct_new(CipherSeed::random()).unwrap(),
         ))
         .unwrap();
         create_wallet_output_with_data(
-            script!(Nop).unwrap(),
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
             OutputFeatures::default(),
             &TestParams::new(&key_manager),
             MicroMinotari(value),

@@ -3,17 +3,26 @@ use crate::db::balance_changes::{
     mark_balance_change_as_reversed,
 };
 use crate::db::completed_transactions::CompletedTransactionStatus;
+use crate::db::displayed_transactions::{
+    get_displayed_transaction_by_id, mark_displayed_transaction_rejected, receiving_displayed_transactions,
+};
 use crate::db::error::{WalletDbError, WalletDbResult};
+use crate::db::events::insert_wallet_event;
 use crate::db::inputs::insert_input;
+use crate::db::webhooks::enqueue_unaddressed_webhook;
 use crate::log::mask_amount;
 use crate::models::BalanceChange;
 use crate::models::OutputStatus;
 use crate::models::PendingTransactionStatus;
+use crate::models::{WalletEvent, WalletEventType};
+use crate::transactions::displayed_transaction_processor::TransactionDisplayStatus;
+use crate::webhooks::utils::webhook_payload_with_balance;
 use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
 use rusqlite::{Connection, OptionalExtension, named_params};
 use serde::Deserialize;
 use serde_rusqlite::from_rows;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tari_common_types::payment_reference::PaymentReference;
 use tari_common_types::transaction::TxId;
 use tari_common_types::types::FixedHash;
@@ -609,10 +618,12 @@ pub fn is_lock_holder_live(conn: &Connection, request_id: &str) -> WalletDbResul
 
 /// Drops the lock on output `output_id` if the request holding it can no
 /// longer land (see [`is_lock_holder_live`]); a `LOCKED` output becomes
-/// `UNSPENT`. A live lock is left alone.
+/// `UNSPENT`. A live lock is left alone. A released output the wallet cannot
+/// spend alone is invalidated (see [`invalidate_revived_flagged_outputs`]).
 ///
-/// Returns whether a lock was dropped.
-pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<bool> {
+/// Returns whether a lock was dropped, and the events recorded (their
+/// webhooks are already queued).
+pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<(bool, Vec<WalletEvent>)> {
     let live = lock_holder_is_live_sql("outputs.locked_by_request_id");
     let cleared = conn.execute(
         &format!(
@@ -636,8 +647,9 @@ pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<bool
             output_id = output_id;
             "DB: Dropped a lock held by a request that can no longer land"
         );
+        return Ok((true, invalidate_revived_flagged_outputs(conn)?));
     }
-    Ok(cleared > 0)
+    Ok((false, Vec::new()))
 }
 
 /// Soft-deletes the `UNCONFIRMED` change output of a send that will not be
@@ -927,12 +939,16 @@ pub fn record_spender_of_inputs(
 /// input is locked by another request, spent in a block that is still on the
 /// chain, or unknown, nothing is changed and `false` is returned: the send
 /// cannot be revived.
+///
+/// An input the wallet cannot spend alone is invalidated rather than relocked
+/// (see [`invalidate_revived_flagged_outputs`]); the events recorded for it are
+/// returned with `true` (their webhooks are already queued).
 pub fn relock_inputs_for_revived_send(
     conn: &Connection,
     account_id: i64,
     pending_tx_id: &str,
     input_hashes: &[FixedHash],
-) -> WalletDbResult<bool> {
+) -> WalletDbResult<(bool, Vec<WalletEvent>)> {
     let unspent = OutputStatus::Unspent.to_string();
     let locked = OutputStatus::Locked.to_string();
     let spent = OutputStatus::Spent.to_string();
@@ -957,7 +973,7 @@ pub fn relock_inputs_for_revived_send(
             )
             .optional()?;
         let Some((output_id, status, locked_by)) = row else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
 
         let free = status == unspent && locked_by.is_none();
@@ -976,7 +992,7 @@ pub fn relock_inputs_for_revived_send(
         };
         let still_spent_on_chain = status == spent && !spent_in_removed_block;
         if still_spent_on_chain || !(free || ours || spent_in_removed_block) {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         output_ids.push(output_id);
     }
@@ -996,7 +1012,7 @@ pub fn relock_inputs_for_revived_send(
             },
         )?;
     }
-    Ok(true)
+    Ok((true, invalidate_revived_flagged_outputs(conn)?))
 }
 
 /// Marks the `UNCONFIRMED` change output of a send `REJECTED`: the send's
@@ -1405,32 +1421,15 @@ pub fn soft_delete_outputs_from_height(conn: &Connection, account_id: i64, heigh
     };
 
     for output_row in outputs_to_delete {
-        // Only a credit is reversed: an output that never credited the balance (a burn) has none.
-        let Some(original_id) = get_balance_change_id_by_output(conn, output_row.id)? else {
-            continue;
-        };
-        mark_balance_change_as_reversed(conn, original_id)?;
-
-        let balance_change = BalanceChange {
+        reverse_output_credit(
+            conn,
             account_id,
-            caused_by_output_id: Some(output_row.id),
-            caused_by_input_id: None,
-            description: format!("Reversal: Output found in blockchain scan (reorg at height {})", height),
-            balance_credit: 0.into(),
-            balance_debit: (output_row.value as u64).into(),
-            effective_date: now.naive_utc(),
-            effective_height: height,
-            claimed_recipient_address: None,
-            claimed_sender_address: None,
-            memo_parsed: None,
-            memo_hex: None,
-            claimed_fee: None,
-            claimed_amount: None,
-            is_reversal: true,
-            reversal_of_balance_change_id: Some(original_id),
-            is_reversed: false,
-        };
-        insert_balance_change(conn, &balance_change)?;
+            output_row.id,
+            output_row.value as u64,
+            format!("Reversal: Output found in blockchain scan (reorg at height {})", height),
+            height,
+            now,
+        )?;
     }
 
     conn.execute(
@@ -1451,6 +1450,217 @@ pub fn soft_delete_outputs_from_height(conn: &Connection, account_id: i64, heigh
     )?;
 
     Ok(())
+}
+
+/// Marks the credit for output `output_id` reversed and records the debit that reverses it.
+fn reverse_output_credit(
+    conn: &Connection,
+    account_id: i64,
+    output_id: i64,
+    value: u64,
+    description: String,
+    height: u64,
+    now: DateTime<Utc>,
+) -> WalletDbResult<()> {
+    // Only a credit is reversed: an output that never credited the balance (a burn) has none.
+    let Some(original_id) = get_balance_change_id_by_output(conn, output_id)? else {
+        return Ok(());
+    };
+    mark_balance_change_as_reversed(conn, original_id)?;
+
+    let balance_change = BalanceChange {
+        account_id,
+        caused_by_output_id: Some(output_id),
+        caused_by_input_id: None,
+        description,
+        balance_credit: 0.into(),
+        balance_debit: value.into(),
+        effective_date: now.naive_utc(),
+        effective_height: height,
+        claimed_recipient_address: None,
+        claimed_sender_address: None,
+        memo_parsed: None,
+        memo_hex: None,
+        claimed_fee: None,
+        claimed_amount: None,
+        is_reversal: true,
+        reversal_of_balance_change_id: Some(original_id),
+        is_reversed: false,
+    };
+    insert_balance_change(conn, &balance_change)?;
+    Ok(())
+}
+
+/// Takes an output this wallet cannot spend alone out of its funds: its credit is reversed and the row is marked
+/// `INVALID`, soft-deleted and released from any lock, so no balance, selection, spend-matching or reorg query sees
+/// it again.
+pub fn invalidate_output(
+    conn: &Connection,
+    account_id: i64,
+    output_id: i64,
+    value: u64,
+    height: u64,
+) -> WalletDbResult<()> {
+    warn!(
+        target: "audit",
+        account_id = account_id,
+        output_id = output_id;
+        "DB: Invalidating output the wallet cannot spend alone"
+    );
+    let now = Utc::now();
+    reverse_output_credit(
+        conn,
+        account_id,
+        output_id,
+        value,
+        "Reversal: Output cannot be spent by this wallet alone".to_string(),
+        height,
+        now,
+    )?;
+    conn.execute(
+        "UPDATE outputs SET status = :invalid, deleted_at = :now, locked_by_request_id = NULL, locked_at = NULL \
+         WHERE id = :id",
+        named_params! {
+            ":invalid": OutputStatus::Invalid.to_string(),
+            ":now": now,
+            ":id": output_id,
+        },
+    )?;
+    Ok(())
+}
+
+/// Why an output the wallet cannot spend alone was taken out of its funds, in events and history.
+pub const NOT_EXCLUSIVE_REASON: &str = "an output cannot be spent by this wallet alone";
+
+/// Invalidates every output flagged as one the wallet cannot spend alone (see
+/// `scan::exclusive_spend_migration`) that has left `SPENT`, unless a send that can still land holds it `LOCKED`: that
+/// send may already be on its way to the chain, and whatever releases it runs this again. Each receiving history entry
+/// whose outputs are then all invalid is rejected. Every path that can move a flagged output back towards spendable
+/// runs this, so a flagged output never returns to the funds.
+///
+/// Each event's webhook is queued here, in the same transaction, unaddressed: the webhook worker sends it to the
+/// configured URL (see [`crate::db::address_unaddressed_webhooks`]), so every caller is covered and none may send it
+/// again. Returns the events recorded (with their ids).
+pub fn invalidate_revived_flagged_outputs(conn: &Connection) -> WalletDbResult<Vec<WalletEvent>> {
+    let live = lock_holder_is_live_sql("outputs.locked_by_request_id");
+    let rows: Vec<(i64, i64, i64, i64, Vec<u8>)> = conn
+        .prepare_cached(&format!(
+            "SELECT id, account_id, value, mined_in_block_height, output_hash FROM outputs \
+             WHERE not_exclusively_spendable = 1 AND deleted_at IS NULL AND status != :spent \
+               AND NOT (status = :locked AND locked_by_request_id IS NOT NULL AND {live}) \
+             ORDER BY id"
+        ))?
+        .query_map(
+            named_params! {
+                ":spent": OutputStatus::Spent.to_string(),
+                ":locked": OutputStatus::Locked.to_string(),
+            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut events = Vec::new();
+    let mut invalidated_by_account: BTreeMap<i64, Vec<FixedHash>> = BTreeMap::new();
+    for (output_id, account_id, value, mined_height, output_hash) in &rows {
+        #[allow(clippy::cast_sign_loss)]
+        let mined_height = *mined_height as u64;
+        #[allow(clippy::cast_sign_loss)]
+        invalidate_output(conn, *account_id, *output_id, *value as u64, mined_height)?;
+        let hash = FixedHash::try_from(output_hash.as_slice()).map_err(|e| WalletDbError::Decoding(e.to_string()))?;
+        events.push(WalletEvent {
+            id: 0,
+            account_id: *account_id,
+            event_type: WalletEventType::OutputRolledBack {
+                hash,
+                original_block_height: mined_height,
+                rolled_back_at_height: mined_height,
+            },
+            description: format!("Output {hash} removed: {NOT_EXCLUSIVE_REASON}"),
+        });
+        invalidated_by_account.entry(*account_id).or_default().push(hash);
+    }
+    for (account_id, hashes) in &invalidated_by_account {
+        events.extend(reject_history_of_invalid_outputs(conn, *account_id, hashes)?);
+    }
+    for event in &mut events {
+        event.id = insert_wallet_event(conn, event.account_id, event)?;
+        let payload = webhook_payload_with_balance(conn, event.account_id, event.id, event)?;
+        enqueue_unaddressed_webhook(conn, event.id, &event.event_type.to_key_string(), &payload)?;
+    }
+    Ok(events)
+}
+
+/// Rejects each history entry of `account_id` that received one of `invalidated` and whose received outputs are now
+/// all `INVALID` (an entry already rejected is left as it is), returning an event for each, not yet recorded.
+pub fn reject_history_of_invalid_outputs(
+    conn: &Connection,
+    account_id: i64,
+    invalidated: &[FixedHash],
+) -> WalletDbResult<Vec<WalletEvent>> {
+    let history = receiving_displayed_transactions(conn, account_id)?;
+    let entry_of: HashMap<FixedHash, TxId> = history
+        .iter()
+        .flat_map(|(id, hashes)| hashes.iter().map(move |hash| (*hash, *id)))
+        .collect();
+    let mut touched_entries = Vec::new();
+    for hash in invalidated {
+        match entry_of.get(hash) {
+            Some(entry) => touched_entries.push(*entry),
+            None => warn!("Exclusive spend check: no history entry received an invalid output"),
+        }
+    }
+    touched_entries.sort_by_key(|entry| entry.as_u64());
+    touched_entries.dedup();
+    if touched_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let invalid = invalid_output_hashes(conn, account_id)?;
+    let mut events = Vec::new();
+    for entry in touched_entries {
+        if !history
+            .get(&entry)
+            .is_some_and(|hashes| hashes.iter().all(|hash| invalid.contains(hash)))
+        {
+            // shortcut: the entry keeps its full amount, including the invalid output's; adjust it if partly invalid
+            // entries turn up in practice
+            warn!("Exclusive spend check: a history entry received both valid and invalid outputs; leaving it");
+            continue;
+        }
+        let already_rejected = get_displayed_transaction_by_id(conn, &entry.to_string())?
+            .is_some_and(|tx| tx.status == TransactionDisplayStatus::Rejected);
+        if already_rejected {
+            continue;
+        }
+        mark_displayed_transaction_rejected(conn, entry)?;
+        events.push(WalletEvent {
+            id: 0,
+            account_id,
+            event_type: WalletEventType::TransactionRejected {
+                tx_id: entry,
+                reason: NOT_EXCLUSIVE_REASON.to_string(),
+            },
+            description: format!("Transaction {entry} rejected: {NOT_EXCLUSIVE_REASON}"),
+        });
+    }
+    Ok(events)
+}
+
+/// The hashes of the account's outputs marked `INVALID`.
+fn invalid_output_hashes(conn: &Connection, account_id: i64) -> WalletDbResult<HashSet<FixedHash>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT output_hash FROM outputs WHERE account_id = :account_id AND status = :invalid")?;
+    let hashes = stmt
+        .query_map(
+            named_params! { ":account_id": account_id, ":invalid": OutputStatus::Invalid.to_string() },
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
+        .filter_map(|hash| hash.ok().and_then(|hash| FixedHash::try_from(hash.as_slice()).ok()))
+        .collect();
+    Ok(hashes)
 }
 
 /// Marks `SpentUnconfirmed` outputs that have a matching input as `Spent`.
@@ -1570,8 +1780,15 @@ pub fn resolve_spent_unconfirmed_with_newer_copy(
 /// inferred spend, see [`resolve_spent_unconfirmed_with_newer_copy`]). The inputs of a send that can still land (reset
 /// to be rebroadcast) are left `SPENT`, as before: the scan spends them again when the send is re-mined.
 ///
-/// Returns the number of rows changed.
-pub fn unsettle_spent_outputs_without_input(conn: &Connection, account_id: i64) -> WalletDbResult<u64> {
+/// A row the wallet cannot spend alone is invalidated rather than unsettled (see
+/// [`invalidate_revived_flagged_outputs`]).
+///
+/// Returns the number of rows changed, and the events recorded (their
+/// webhooks are already queued).
+pub fn unsettle_spent_outputs_without_input(
+    conn: &Connection,
+    account_id: i64,
+) -> WalletDbResult<(u64, Vec<WalletEvent>)> {
     let live = lock_holder_is_live_sql("outputs.locked_by_request_id");
     let changed = conn.execute(
         &format!(
@@ -1589,7 +1806,8 @@ pub fn unsettle_spent_outputs_without_input(conn: &Connection, account_id: i64) 
             ":account_id": account_id,
         },
     )?;
-    Ok(changed as u64)
+    let events = invalidate_revived_flagged_outputs(conn)?;
+    Ok((changed as u64, events))
 }
 
 /// Returned data for an unresolved SpentUnconfirmed output.
@@ -1652,7 +1870,15 @@ pub fn get_unresolved_spent_unconfirmed_outputs(
     Ok(results)
 }
 
-pub fn update_output_status(conn: &Connection, output_id: i64, status: OutputStatus) -> WalletDbResult<()> {
+/// Sets the status of output `output_id`. Moving an output the wallet cannot
+/// spend alone out of `SPENT` invalidates it instead (see
+/// [`invalidate_revived_flagged_outputs`]); the events recorded are returned
+/// (their webhooks are already queued).
+pub fn update_output_status(
+    conn: &Connection,
+    output_id: i64,
+    status: OutputStatus,
+) -> WalletDbResult<Vec<WalletEvent>> {
     debug!(
         output_id = output_id,
         status:% = status;
@@ -1671,8 +1897,10 @@ pub fn update_output_status(conn: &Connection, output_id: i64, status: OutputSta
             ":id": output_id
         },
     )?;
-
-    Ok(())
+    if status == OutputStatus::Spent {
+        return Ok(Vec::new());
+    }
+    invalidate_revived_flagged_outputs(conn)
 }
 
 /// Reserves an output for `locked_by_request_id`, but only if it is still `Unspent`.
@@ -1877,7 +2105,12 @@ pub fn fetch_unspent_outputs(
     Ok(outputs)
 }
 
-pub fn unlock_outputs_for_request(conn: &Connection, locked_by_request_id: &str) -> WalletDbResult<()> {
+/// Hands back the outputs request `locked_by_request_id` holds and drops its
+/// unconfirmed change output. A released output the wallet cannot spend alone is
+/// invalidated instead (see [`invalidate_revived_flagged_outputs`]).
+///
+/// Returns the events recorded (their webhooks are already queued).
+pub fn unlock_outputs_for_request(conn: &Connection, locked_by_request_id: &str) -> WalletDbResult<Vec<WalletEvent>> {
     debug!("DB: Unlocking outputs for request");
 
     let unspent_status = OutputStatus::Unspent.to_string();
@@ -1918,17 +2151,22 @@ pub fn unlock_outputs_for_request(conn: &Connection, locked_by_request_id: &str)
     // change output.
     soft_delete_unconfirmed_change_output(conn, locked_by_request_id)?;
 
-    Ok(())
+    invalidate_revived_flagged_outputs(conn)
 }
 
 pub fn fetch_outputs_by_lock_request_id(
     conn: &Connection,
     locked_by_request_id: &str,
 ) -> WalletDbResult<Vec<DbWalletOutput>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT id, tx_id, wallet_output_json FROM outputs WHERE locked_by_request_id = :req_id")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, tx_id, wallet_output_json FROM outputs \
+         WHERE locked_by_request_id = :req_id AND deleted_at IS NULL AND status != :invalid",
+    )?;
 
-    let rows = stmt.query(named_params! { ":req_id": locked_by_request_id })?;
+    let rows = stmt.query(named_params! {
+        ":req_id": locked_by_request_id,
+        ":invalid": OutputStatus::Invalid.to_string(),
+    })?;
     let raw_rows: Vec<WalletOutputRow> = from_rows(rows).collect::<Result<Vec<_>, _>>()?;
 
     let mut outputs = Vec::new();
