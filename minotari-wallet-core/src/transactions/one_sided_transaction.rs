@@ -411,6 +411,7 @@ impl OneSidedTransaction {
             &payment_recipients,
             main_payment_id,
             sender_address,
+            None,
         )
         .map_err(map_change_required_error)?;
 
@@ -520,7 +521,7 @@ mod tests {
     fn signs(recipient: Recipient) -> bool {
         use crate::transactions::{burn::tests::setup_funded_account, fund_locker::FundLocker};
         use tari_transaction_components::offline_signing::{
-            ConfirmationMode, PayloadSummary, present_payload_summary, sign_locked_transaction,
+            ConfirmationMode, PayloadKeyPolicy, PayloadSummary, present_payload_summary, sign_locked_transaction,
         };
 
         let fee = MicroMinotari(5);
@@ -559,6 +560,7 @@ mod tests {
             ConsensusConstantsBuilder::new(Network::LocalNet).build(),
             Network::LocalNet,
             summary.confirm(confirmation).expect("confirm"),
+            &PayloadKeyPolicy::default(),
         )
         .map_err(map_change_required_error)
         .is_ok()

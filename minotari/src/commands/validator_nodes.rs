@@ -30,8 +30,8 @@ use tari_transaction_components::{
     consensus::ConsensusConstantsBuilder,
     key_manager::TransactionKeyManagerInterface,
     offline_signing::{
-        ConfirmationMode, ConfirmedPayload, PayloadSummary, models::PrepareOneSidedTransactionForSigningResult,
-        present_payload_summary, sign_locked_transaction,
+        ConfirmationMode, ConfirmedPayload, PayloadKeyPolicy, PayloadSummary,
+        models::PrepareOneSidedTransactionForSigningResult, present_payload_summary, sign_locked_transaction,
     },
     tari_amount::MicroMinotari,
 };
@@ -184,9 +184,15 @@ async fn sign_save_and_broadcast(
     let key_manager = account.get_key_manager(password)?;
     let consensus_constants = ConsensusConstantsBuilder::new(network).build();
     let confirmed = confirm_own_payload(unsigned_result)?;
-    let signed_result = sign_locked_transaction(&key_manager, consensus_constants, network, confirmed)
-        .map_err(map_change_required_error)
-        .map_err(|e| anyhow!("Failed to sign {} transaction: {}", tx_kind, e))?;
+    let signed_result = sign_locked_transaction(
+        &key_manager,
+        consensus_constants,
+        network,
+        confirmed,
+        &PayloadKeyPolicy::default(),
+    )
+    .map_err(map_change_required_error)
+    .map_err(|e| anyhow!("Failed to sign {} transaction: {}", tx_kind, e))?;
 
     let completed_tx_id = signed_result.signed_transaction.tx_id;
     let kernel_excess = signed_result

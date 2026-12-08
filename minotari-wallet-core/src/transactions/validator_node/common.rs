@@ -123,6 +123,7 @@ pub(crate) fn build_vn_pay_to_self_tx(
         &[payment_recipient],
         memo,
         sender_address,
+        None,
     )
     .map_err(map_change_required_error)
 }

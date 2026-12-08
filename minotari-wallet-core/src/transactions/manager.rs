@@ -895,6 +895,7 @@ impl TransactionSender {
                 &payment_recipients,
                 main_payment_id,
                 sender_address,
+                None,
             )
             .map_err(map_change_required_error)?;
 
@@ -2608,6 +2609,7 @@ mod tests {
                 tx_id: prepared.tx_id,
             },
             request: prepared,
+            receipt: None,
         };
         (sender, signed)
     }
