@@ -4,11 +4,13 @@ use crate::db::balance_changes::{
 };
 use crate::db::completed_transactions::CompletedTransactionStatus;
 use crate::db::error::{WalletDbError, WalletDbResult};
+use crate::db::events::insert_wallet_event;
 use crate::db::inputs::insert_input;
 use crate::log::mask_amount;
 use crate::models::BalanceChange;
 use crate::models::OutputStatus;
 use crate::models::PendingTransactionStatus;
+use crate::models::{WalletEvent, WalletEventType};
 use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
 use rusqlite::{Connection, OptionalExtension, named_params};
@@ -996,6 +998,7 @@ pub fn relock_inputs_for_revived_send(
             },
         )?;
     }
+    invalidate_revived_flagged_outputs(conn)?;
     Ok(true)
 }
 
@@ -1513,6 +1516,40 @@ pub fn invalidate_output(
     Ok(())
 }
 
+/// Invalidates every output flagged as one the wallet cannot spend alone (see
+/// `scan::exclusive_spend_migration`) that has left `SPENT`, recording an event for each. Every path that can move a
+/// spent output back towards spendable runs this, so a flagged output never returns to the funds.
+pub fn invalidate_revived_flagged_outputs(conn: &Connection) -> WalletDbResult<usize> {
+    let rows: Vec<(i64, i64, i64, i64, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT id, account_id, value, mined_in_block_height, output_hash FROM outputs \
+             WHERE not_exclusively_spendable = 1 AND deleted_at IS NULL AND status != :spent",
+        )?
+        .query_map(named_params! { ":spent": OutputStatus::Spent.to_string() }, |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (output_id, account_id, value, mined_height, output_hash) in &rows {
+        #[allow(clippy::cast_sign_loss)]
+        let mined_height = *mined_height as u64;
+        #[allow(clippy::cast_sign_loss)]
+        invalidate_output(conn, *account_id, *output_id, *value as u64, mined_height)?;
+        let hash = FixedHash::try_from(output_hash.as_slice()).map_err(|e| WalletDbError::Decoding(e.to_string()))?;
+        let event = WalletEvent {
+            id: 0,
+            account_id: *account_id,
+            event_type: WalletEventType::OutputRolledBack {
+                hash,
+                original_block_height: mined_height,
+                rolled_back_at_height: mined_height,
+            },
+            description: format!("Output {hash} removed: an output cannot be spent by this wallet alone"),
+        };
+        insert_wallet_event(conn, *account_id, &event)?;
+    }
+    Ok(rows.len())
+}
+
 /// Marks `SpentUnconfirmed` outputs that have a matching input as `Spent`.
 /// Returns the number of outputs marked as spent.
 pub fn resolve_spent_unconfirmed_with_inputs(conn: &Connection, account_id: i64) -> WalletDbResult<u64> {
@@ -1649,6 +1686,7 @@ pub fn unsettle_spent_outputs_without_input(conn: &Connection, account_id: i64) 
             ":account_id": account_id,
         },
     )?;
+    invalidate_revived_flagged_outputs(conn)?;
     Ok(changed as u64)
 }
 
@@ -1731,6 +1769,9 @@ pub fn update_output_status(conn: &Connection, output_id: i64, status: OutputSta
             ":id": output_id
         },
     )?;
+    if status != OutputStatus::Spent {
+        invalidate_revived_flagged_outputs(conn)?;
+    }
 
     Ok(())
 }

@@ -231,6 +231,7 @@ pub fn abandon_send(
         "#,
         rusqlite::named_params! { ":req": send.pending_tx_id },
     )?;
+    db::invalidate_revived_flagged_outputs(&db_tx)?;
     let displayed_transaction = db::mark_displayed_transaction_rejected(&db_tx, tx_id)?;
 
     let mut event = WalletEvent {

@@ -58,7 +58,7 @@ pub fn check_stored_outputs(
 /// as `INVALID`, and rejects each history entry whose received outputs are now all invalid. Each change is recorded as
 /// a wallet event and sent to `webhook_config`. Returns how many outputs were marked.
 ///
-/// Outputs the wallet has already spent are left alone. A locked one is invalidated too and the still-pending send
+/// Outputs the wallet has already spent are left alone, only flagged so they cannot come back. A locked one is invalidated too and the still-pending send
 /// holding it is cancelled, so neither releasing nor retrying that send brings it back. One locked by a send past
 /// pending that can still land is left alone, since that send may already be on its way to the chain and settles by
 /// matching its inputs; the account then stays unchecked so a later run sees the output again once the send is done
@@ -79,7 +79,8 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
             r#"
             SELECT id, value, status, locked_by_request_id, mined_in_block_height, wallet_output_json
             FROM outputs
-            WHERE account_id = :account_id AND status IN (:unspent, :locked, :spent_unconfirmed) AND deleted_at IS NULL
+            WHERE account_id = :account_id AND status IN (:unspent, :locked, :spent_unconfirmed, :spent)
+              AND deleted_at IS NULL
             "#,
         )?;
         let rows = stmt.query(named_params! {
@@ -87,6 +88,7 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
             ":unspent": OutputStatus::Unspent.to_string(),
             ":locked": OutputStatus::Locked.to_string(),
             ":spent_unconfirmed": OutputStatus::SpentUnconfirmed.to_string(),
+            ":spent": OutputStatus::Spent.to_string(),
         })?;
         from_rows::<StoredOutputRow>(rows).collect::<Result<Vec<_>, _>>()?
     };
@@ -112,6 +114,15 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
                 continue;
             },
         };
+        // A spent output stays as it is, but may not come back: whatever moves it back towards spendable invalidates it
+        // (see `db::invalidate_revived_flagged_outputs`)
+        if row.status == OutputStatus::Spent.to_string() {
+            tx.execute(
+                "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = :id",
+                named_params! { ":id": row.id },
+            )?;
+            continue;
+        }
         let lock_holder = row
             .locked_by_request_id
             .filter(|_| row.status == OutputStatus::Locked.to_string());
@@ -741,5 +752,87 @@ mod tests {
         assert_eq!(status_of(&conn, burn), ("INVALID".to_string(), true));
         assert_eq!(status_of(&conn, payment), ("UNSPENT".to_string(), false));
         assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(1_000));
+    }
+
+    /// A spent Nop output with its credit and the spend's debit, flagged by the cleanup. Returns its id and hash.
+    fn flagged_spent_clawback(conn: &mut Connection, account_id: i64, key_manager: &KeyManager) -> (i64, FixedHash) {
+        let (clawback, hash) = insert_credited_output(
+            conn,
+            account_id,
+            key_manager,
+            OutputType::Standard,
+            script!(Nop).unwrap(),
+            50_000,
+            OutputStatus::Spent,
+        );
+        let input_id = crate::db::insert_input(conn, account_id, clawback, 150, &[2u8; 32], 1_700_000_000).unwrap();
+        insert_balance_change(
+            conn,
+            &BalanceChange {
+                account_id,
+                caused_by_output_id: None,
+                caused_by_input_id: Some(input_id),
+                description: "Output spent".to_string(),
+                balance_credit: 0.into(),
+                balance_debit: 50_000.into(),
+                effective_date: Utc::now().naive_utc(),
+                effective_height: 150,
+                claimed_recipient_address: None,
+                claimed_sender_address: None,
+                memo_parsed: None,
+                memo_hex: None,
+                claimed_fee: None,
+                claimed_amount: None,
+                is_reversal: false,
+                reversal_of_balance_change_id: None,
+                is_reversed: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            invalidate_not_exclusively_spendable_outputs(conn, account_id, key_manager, None).unwrap(),
+            0
+        );
+        assert_eq!(status_of(conn, clawback), ("SPENT".to_string(), false));
+        (clawback, hash)
+    }
+
+    #[test]
+    fn a_flagged_spent_output_a_reorg_unspends_is_invalidated_not_revived() {
+        let (_temp, pool, account, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        let (clawback, _) = flagged_spent_clawback(&mut conn, account.id, &key_manager);
+        assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(0));
+
+        // A reorg removes the spend. The output is not left for the node to report unspent, which would make it
+        // spendable again.
+        crate::db::soft_delete_inputs_from_height(&conn, account.id, 150).unwrap();
+        crate::db::unsettle_spent_outputs_without_input(&conn, account.id).unwrap();
+        for only_unsettled_by_reorg in [true, false] {
+            assert!(
+                crate::db::get_unresolved_spent_unconfirmed_outputs(&conn, account.id, only_unsettled_by_reorg)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
+        assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(0));
+        assert_eq!(event_types(&conn, account.id), vec!["OutputRolledBack"]);
+    }
+
+    #[test]
+    fn a_flagged_spent_output_a_revived_send_relocks_is_invalidated_not_released() {
+        let (_temp, pool, account, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        let (clawback, hash) = flagged_spent_clawback(&mut conn, account.id, &key_manager);
+
+        crate::db::soft_delete_inputs_from_height(&conn, account.id, 150).unwrap();
+        crate::db::relock_inputs_for_revived_send(&conn, account.id, "send", &[hash]).unwrap();
+        assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
+        // The send is rejected later and its inputs released
+        unlock_outputs_for_request(&conn, "send").unwrap();
+        assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
+        assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(0));
     }
 }
