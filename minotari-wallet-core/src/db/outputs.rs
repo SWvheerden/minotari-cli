@@ -9,12 +9,14 @@ use crate::db::displayed_transactions::{
 use crate::db::error::{WalletDbError, WalletDbResult};
 use crate::db::events::insert_wallet_event;
 use crate::db::inputs::insert_input;
+use crate::db::webhooks::enqueue_unaddressed_webhook;
 use crate::log::mask_amount;
 use crate::models::BalanceChange;
 use crate::models::OutputStatus;
 use crate::models::PendingTransactionStatus;
 use crate::models::{WalletEvent, WalletEventType};
 use crate::transactions::displayed_transaction_processor::TransactionDisplayStatus;
+use crate::webhooks::utils::webhook_payload_with_balance;
 use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
 use rusqlite::{Connection, OptionalExtension, named_params};
@@ -619,8 +621,8 @@ pub fn is_lock_holder_live(conn: &Connection, request_id: &str) -> WalletDbResul
 /// `UNSPENT`. A live lock is left alone. A released output the wallet cannot
 /// spend alone is invalidated (see [`invalidate_revived_flagged_outputs`]).
 ///
-/// Returns whether a lock was dropped, and the events recorded for the caller
-/// to send to a webhook.
+/// Returns whether a lock was dropped, and the events recorded (their
+/// webhooks are already queued).
 pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<(bool, Vec<WalletEvent>)> {
     let live = lock_holder_is_live_sql("outputs.locked_by_request_id");
     let cleared = conn.execute(
@@ -940,7 +942,7 @@ pub fn record_spender_of_inputs(
 ///
 /// An input the wallet cannot spend alone is invalidated rather than relocked
 /// (see [`invalidate_revived_flagged_outputs`]); the events recorded for it are
-/// returned with `true`, for the caller to send to a webhook.
+/// returned with `true` (their webhooks are already queued).
 pub fn relock_inputs_for_revived_send(
     conn: &Connection,
     account_id: i64,
@@ -1536,7 +1538,9 @@ pub const NOT_EXCLUSIVE_REASON: &str = "an output cannot be spent by this wallet
 /// whose outputs are then all invalid is rejected. Every path that can move a flagged output back towards spendable
 /// runs this, so a flagged output never returns to the funds.
 ///
-/// Returns the events recorded (with their ids), for the caller to send to a webhook.
+/// Each event's webhook is queued here, in the same transaction, unaddressed: the webhook worker sends it to the
+/// configured URL (see [`crate::db::address_unaddressed_webhooks`]), so every caller is covered and none may send it
+/// again. Returns the events recorded (with their ids).
 pub fn invalidate_revived_flagged_outputs(conn: &Connection) -> WalletDbResult<Vec<WalletEvent>> {
     let live = lock_holder_is_live_sql("outputs.locked_by_request_id");
     let rows: Vec<(i64, i64, i64, i64, Vec<u8>)> = conn
@@ -1583,6 +1587,8 @@ pub fn invalidate_revived_flagged_outputs(conn: &Connection) -> WalletDbResult<V
     }
     for event in &mut events {
         event.id = insert_wallet_event(conn, event.account_id, event)?;
+        let payload = webhook_payload_with_balance(conn, event.account_id, event.id, event)?;
+        enqueue_unaddressed_webhook(conn, event.id, &event.event_type.to_key_string(), &payload)?;
     }
     Ok(events)
 }
@@ -1777,8 +1783,8 @@ pub fn resolve_spent_unconfirmed_with_newer_copy(
 /// A row the wallet cannot spend alone is invalidated rather than unsettled (see
 /// [`invalidate_revived_flagged_outputs`]).
 ///
-/// Returns the number of rows changed, and the events recorded for the caller
-/// to send to a webhook.
+/// Returns the number of rows changed, and the events recorded (their
+/// webhooks are already queued).
 pub fn unsettle_spent_outputs_without_input(
     conn: &Connection,
     account_id: i64,
@@ -1866,8 +1872,8 @@ pub fn get_unresolved_spent_unconfirmed_outputs(
 
 /// Sets the status of output `output_id`. Moving an output the wallet cannot
 /// spend alone out of `SPENT` invalidates it instead (see
-/// [`invalidate_revived_flagged_outputs`]); the events recorded are returned for
-/// the caller to send to a webhook.
+/// [`invalidate_revived_flagged_outputs`]); the events recorded are returned
+/// (their webhooks are already queued).
 pub fn update_output_status(
     conn: &Connection,
     output_id: i64,
@@ -2103,7 +2109,7 @@ pub fn fetch_unspent_outputs(
 /// unconfirmed change output. A released output the wallet cannot spend alone is
 /// invalidated instead (see [`invalidate_revived_flagged_outputs`]).
 ///
-/// Returns the events recorded, for the caller to send to a webhook.
+/// Returns the events recorded (their webhooks are already queued).
 pub fn unlock_outputs_for_request(conn: &Connection, locked_by_request_id: &str) -> WalletDbResult<Vec<WalletEvent>> {
     debug!("DB: Unlocking outputs for request");
 

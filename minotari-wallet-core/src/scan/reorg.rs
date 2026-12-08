@@ -264,9 +264,8 @@ pub fn rollback_from_height(
                 .map(|t| t.body().inputs().iter().map(|i| i.output_hash()).collect());
         let revived = match &input_hashes {
             Some(input_hashes) => {
-                let (revived, events) =
-                    db::relock_inputs_for_revived_send(tx, account_id, pending_tx_id, input_hashes)?;
-                generated_events.extend(events.into_iter().map(|event| (event.id, event)));
+                // An input the guard invalidates queues its own webhook
+                let (revived, _) = db::relock_inputs_for_revived_send(tx, account_id, pending_tx_id, input_hashes)?;
                 revived
             },
             None => false,
@@ -328,12 +327,12 @@ pub fn rollback_from_height(
     }
 
     // After the sends are reset, so the inputs of one being rebroadcast stay spent.
-    let (_, events) = db::unsettle_spent_outputs_without_input(tx, account_id)?;
-    generated_events.extend(events.into_iter().map(|event| (event.id, event)));
+    // An output the guard invalidates queues its own webhook
+    db::unsettle_spent_outputs_without_input(tx, account_id)?;
 
     if let Some(config) = webhook_config {
         for (event_id, event) in generated_events {
-            trigger_webhook_with_balance(tx, event.account_id, event_id, &event, &config)?;
+            trigger_webhook_with_balance(tx, account_id, event_id, &event, &config)?;
         }
     }
 

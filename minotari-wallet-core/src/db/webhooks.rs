@@ -147,6 +147,66 @@ pub fn update_webhook_status(
     Ok(())
 }
 
+/// Status of a webhook queued where the webhook configuration is not known (see [`enqueue_unaddressed_webhook`]).
+/// The worker never fetches it; [`address_unaddressed_webhooks`] turns it into a `pending` one.
+pub const UNADDRESSED_STATUS: &str = "unaddressed";
+
+/// Queues a webhook for an event recorded where the webhook configuration is not at hand (deep in the db layer). The
+/// payload is built now, in the event's transaction; the webhook worker addresses it to the configured URL, or drops it
+/// if its event type is not sent (see [`address_unaddressed_webhooks`]).
+pub fn enqueue_unaddressed_webhook(
+    conn: &Connection,
+    event_id: i64,
+    event_type: &str,
+    payload: &str,
+) -> WalletDbResult<i64> {
+    debug!(event_type = event_type; "DB: Enqueuing unaddressed webhook");
+    conn.execute(
+        r#"
+        INSERT INTO webhook_queue (event_id, event_type, payload, target_url, status, attempt_count, next_retry_at,
+            created_at)
+        VALUES (:event_id, :event_type, :payload, '', :status, 0, datetime('now'), datetime('now'))
+        "#,
+        named_params! {
+            ":event_id": event_id,
+            ":event_type": event_type,
+            ":payload": payload,
+            ":status": UNADDRESSED_STATUS,
+        },
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Addresses every unaddressed webhook to `url`, making it `pending` for delivery, unless `send_only_event_types` is
+/// a non-empty list without its event type, in which case it is dropped (as `trigger_webhook_with_balance` would not
+/// have queued it). Returns how many were addressed.
+pub fn address_unaddressed_webhooks(
+    conn: &Connection,
+    url: &str,
+    send_only_event_types: Option<&[String]>,
+) -> WalletDbResult<usize> {
+    let rows: Vec<(i64, String)> = conn
+        .prepare_cached("SELECT id, event_type FROM webhook_queue WHERE status = :status ORDER BY id")?
+        .query_map(named_params! { ":status": UNADDRESSED_STATUS }, |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut addressed = 0usize;
+    for (id, event_type) in rows {
+        let sent = send_only_event_types.is_none_or(|allowed| allowed.is_empty() || allowed.contains(&event_type));
+        if sent {
+            conn.execute(
+                "UPDATE webhook_queue SET target_url = :url, status = :pending WHERE id = :id",
+                named_params! { ":url": url, ":pending": WebhookStatus::Pending.to_string(), ":id": id },
+            )?;
+            addressed = addressed.saturating_add(1);
+        } else {
+            conn.execute("DELETE FROM webhook_queue WHERE id = :id", named_params! { ":id": id })?;
+        }
+    }
+    Ok(addressed)
+}
+
 /// Delete old webhooks
 pub fn delete_webhooks_older_than(conn: &Connection, timestamp: NaiveDateTime) -> WalletDbResult<usize> {
     let count = conn.execute(
@@ -256,5 +316,51 @@ mod tests {
 
         let items = fetch_due_webhooks(&conn, 10).unwrap();
         assert!(items.is_empty(), "Successful webhooks should not be fetched");
+    }
+
+    #[test]
+    fn unaddressed_webhooks_are_addressed_or_dropped_by_the_event_filter() {
+        let temp_dir = tempdir().unwrap();
+        let pool = init_db(temp_dir.path().join("unaddressed.db")).unwrap();
+        let conn = pool.get().unwrap();
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+        create_account(&conn, "a", &wallet, "pass").unwrap();
+        let account = get_account_by_name(&conn, "a").unwrap().unwrap();
+        let event = |event_type: WalletEventType| {
+            let event = WalletEvent {
+                id: 0,
+                account_id: account.id,
+                event_type,
+                description: String::new(),
+            };
+            insert_wallet_event(&conn, account.id, &event).unwrap()
+        };
+        let rolled_back = event(WalletEventType::OutputRolledBack {
+            hash: [1u8; 32].into(),
+            original_block_height: 1,
+            rolled_back_at_height: 1,
+        });
+        let rejected = event(WalletEventType::TransactionRejected {
+            tx_id: 1u64.into(),
+            reason: String::new(),
+        });
+        let kept = enqueue_unaddressed_webhook(&conn, rolled_back, "OutputRolledBack", "{}").unwrap();
+        enqueue_unaddressed_webhook(&conn, rejected, "TransactionRejected", "{}").unwrap();
+        // Never fetched for delivery before it is addressed
+        assert!(fetch_due_webhooks(&conn, 10).unwrap().is_empty());
+
+        let only = vec!["OutputRolledBack".to_string()];
+        assert_eq!(
+            address_unaddressed_webhooks(&conn, "http://localhost/hook", Some(&only)).unwrap(),
+            1
+        );
+        let due = fetch_due_webhooks(&conn, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, kept);
+        assert_eq!(due[0].target_url, "http://localhost/hook");
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM webhook_queue", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 1, "the filtered-out webhook is dropped");
     }
 }

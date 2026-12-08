@@ -29,11 +29,7 @@ struct StoredOutputRow {
 }
 
 fn is_checked(conn: &Connection, account_id: i64) -> WalletDbResult<bool> {
-    Ok(conn.query_row(
-        "SELECT exclusive_spend_checked FROM accounts WHERE id = :account_id",
-        named_params! { ":account_id": account_id },
-        |row| row.get(0),
-    )?)
+    db::is_exclusive_spend_checked(conn, account_id)
 }
 
 /// How many stored outputs the check reads at a time.
@@ -216,16 +212,16 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
         event.id = db::insert_wallet_event(&tx, account_id, event)?;
     }
 
-    // Only after every row is checked, so a cancelled send's other invalid inputs are invalidated, not released. The
-    // release records its own events, for a flagged output it invalidates.
-    for request_id in &cancelled_sends {
-        events.extend(db::unlock_outputs_for_request(&tx, request_id)?);
-    }
-
     if let Some(config) = webhook_config {
         for event in &events {
-            trigger_webhook_with_balance(&tx, event.account_id, event.id, event, config)?;
+            trigger_webhook_with_balance(&tx, account_id, event.id, event, config)?;
         }
+    }
+
+    // Only after every row is checked, so a cancelled send's other invalid inputs are invalidated, not released. A
+    // flagged output the release invalidates records its own events and queues their webhooks.
+    for request_id in &cancelled_sends {
+        db::unlock_outputs_for_request(&tx, request_id)?;
     }
 
     // Every output is now invalidated, flagged or fine, so the check never has to run again
@@ -404,6 +400,12 @@ mod tests {
         let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
         create_account(&conn, "test", &wallet, "pass").unwrap();
         let account = get_account_by_name(&conn, "test").unwrap().unwrap();
+        // As an account stored before the check existed, whose outputs these tests store
+        conn.execute(
+            "UPDATE accounts SET exclusive_spend_checked = 0 WHERE id = ?1",
+            [account.id],
+        )
+        .unwrap();
         let key_manager = account.get_key_manager("pass").unwrap();
         (temp, pool, account, key_manager)
     }
@@ -512,6 +514,154 @@ mod tests {
         }
         assert!(is_flagged(&conn, spent));
         assert!(is_checked(&conn, account.id).unwrap());
+    }
+
+    #[test]
+    fn coins_cannot_be_locked_until_the_stored_outputs_are_checked() {
+        use crate::{
+            db::insert_scanned_tip_block,
+            transactions::{
+                fund_locker::{ExclusiveSpendCheckPending, FundLocker},
+                idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint},
+            },
+        };
+
+        let (_temp, pool, account, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        insert_scanned_tip_block(&conn, account.id, 200, &[0u8; 32]).unwrap();
+        insert_credited_output(
+            &conn,
+            account.id,
+            &key_manager,
+            OutputType::Standard,
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
+            100_000,
+            OutputStatus::Unspent,
+        );
+        let (_, clawback_hash) = insert_credited_output(
+            &conn,
+            account.id,
+            &key_manager,
+            OutputType::Standard,
+            script!(Nop).unwrap(),
+            500_000,
+            OutputStatus::Unspent,
+        );
+        let lock = |conn: &mut Connection, key: &str| {
+            FundLocker::new().lock(
+                conn,
+                account.id,
+                MicroMinotari(500),
+                1,
+                MicroMinotari(1),
+                Some(1000),
+                IdempotencyBinding::new(
+                    Some(key.to_string()),
+                    IdempotencyOperation::LockFunds,
+                    RequestFingerprint::new(IdempotencyOperation::LockFunds),
+                ),
+                3600,
+                0,
+            )
+        };
+
+        let refused = lock(&mut conn, "before").unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<ExclusiveSpendCheckPending>(),
+            Some(&ExclusiveSpendCheckPending { account_id: account.id })
+        );
+        assert!(refused.to_string().contains("Run a scan"), "{refused}");
+
+        check_stored_outputs(&mut conn, &account, "pass", None).unwrap();
+        let locked = lock(&mut conn, "after").unwrap();
+        assert!(locked.utxos.iter().all(|utxo| utxo.output_hash() != clawback_hash));
+    }
+
+    #[test]
+    fn a_new_account_starts_checked() {
+        let temp = tempdir().unwrap();
+        let pool = init_db(temp.path().join("test.db")).unwrap();
+        let conn = pool.get().unwrap();
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+        create_account(&conn, "new", &wallet, "pass").unwrap();
+        let account = get_account_by_name(&conn, "new").unwrap().unwrap();
+        assert!(is_checked(&conn, account.id).unwrap());
+    }
+
+    #[test]
+    fn an_output_whose_live_reservation_expires_is_invalidated_and_its_webhook_queued() {
+        use crate::db::{create_pending_transaction, expire_and_unlock_pending_transaction, lock_output};
+        use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
+
+        let (_temp, pool, account, key_manager) = setup();
+        let conn = pool.get().unwrap();
+        let (clawback, clawback_hash) = insert_credited_output(
+            &conn,
+            account.id,
+            &key_manager,
+            OutputType::Standard,
+            script!(Nop).unwrap(),
+            50_000,
+            OutputStatus::Unspent,
+        );
+        let entry = insert_receiving_entry(&conn, account.id, 4_242, &[clawback_hash]);
+        let reservation = create_pending_transaction(
+            &conn,
+            "send",
+            &IdempotencyBinding::new(
+                Some("send".to_string()),
+                IdempotencyOperation::LockFunds,
+                RequestFingerprint::new(IdempotencyOperation::LockFunds),
+            ),
+            account.id,
+            false,
+            MicroMinotari(50_000),
+            MicroMinotari(1),
+            MicroMinotari(1),
+            Utc::now() + chrono::TimeDelta::hours(1),
+        )
+        .unwrap();
+        lock_output(&conn, clawback, &reservation, Utc::now()).unwrap();
+        // Flagged while the reservation was live
+        conn.execute(
+            "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = ?1",
+            [clawback],
+        )
+        .unwrap();
+        assert!(crate::db::invalidate_revived_flagged_outputs(&conn).unwrap().is_empty());
+
+        // The unlocker expires the reservation; no webhook configuration is at hand there
+        assert!(expire_and_unlock_pending_transaction(&conn, &reservation).unwrap());
+
+        assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
+        assert_eq!(entry_status(&conn, entry), TransactionDisplayStatus::Rejected);
+        let queued: Vec<(String, String, String)> = conn
+            .prepare("SELECT event_type, status, target_url FROM webhook_queue ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            queued,
+            vec![
+                ("OutputRolledBack".to_string(), "unaddressed".to_string(), String::new()),
+                (
+                    "TransactionRejected".to_string(),
+                    "unaddressed".to_string(),
+                    String::new()
+                ),
+            ]
+        );
+
+        // The worker addresses them to the configured URL
+        assert_eq!(
+            crate::db::address_unaddressed_webhooks(&conn, "http://localhost/hook", None).unwrap(),
+            2
+        );
+        let due = crate::db::fetch_due_webhooks(&conn, 10).unwrap();
+        assert_eq!(due.len(), 2);
+        assert!(due.iter().all(|item| item.target_url == "http://localhost/hook"));
     }
 
     /// A clawback output credited and received by a history entry, locked by a send that was claimed for broadcast

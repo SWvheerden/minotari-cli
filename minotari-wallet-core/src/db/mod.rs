@@ -66,6 +66,7 @@ mod accounts;
 pub(crate) use accounts::WALLET_PARSES;
 pub use accounts::{
     AccountBalance, AccountRow, change_passphrase, create_account, get_account_by_name, get_accounts, get_balance,
+    is_exclusive_spend_checked,
 };
 pub(crate) use accounts::{delete_account, update_account_name};
 
@@ -120,7 +121,10 @@ mod events;
 pub use events::{DbWalletEvent, get_events_by_account_id, insert_wallet_event};
 
 mod webhooks;
-pub use webhooks::{delete_webhooks_older_than, enqueue_webhook, fetch_due_webhooks, update_webhook_status};
+pub use webhooks::{
+    UNADDRESSED_STATUS, address_unaddressed_webhooks, delete_webhooks_older_than, enqueue_unaddressed_webhook,
+    enqueue_webhook, fetch_due_webhooks, update_webhook_status,
+};
 
 mod balance_changes;
 pub use balance_changes::{
@@ -294,13 +298,11 @@ mod tests {
     use crate::models::OutputStatus;
     use crate::transactions::{DisplayedTransactionBuilder, TransactionOutput, TransactionSource};
     use rusqlite::named_params;
-    use tari_common_types::seeds::cipher_seed::CipherSeed;
     use tari_common_types::types::FixedHash;
     use tari_common_types::types::{ComAndPubSignature, CompressedPublicKey};
     use tari_script::{ExecutionStack, TariScript};
     use tari_transaction_components::MicroMinotari;
     use tari_transaction_components::key_manager::TariKeyId;
-    use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
     use tari_transaction_components::transaction_components::{
         EncryptedData, MemoField, OutputFeatures, OutputType, TransactionOutputVersion, WalletOutput,
         covenants::Covenant,
@@ -438,8 +440,13 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         MIGRATIONS.to_version(&mut conn, 36).unwrap();
 
-        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
-        create_account(&conn, "default", &wallet, "password").unwrap();
+        // `create_account` writes columns added by later migrations; only the id is needed here
+        conn.execute(
+            "INSERT INTO accounts (friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday) \
+             VALUES ('default', x'00', x'00', x'00', x'00', 0)",
+            [],
+        )
+        .unwrap();
         let account_id = get_account_by_name(&conn, "default").unwrap().unwrap().id;
 
         let burn_hash = FixedHash::from([0xab; 32]);

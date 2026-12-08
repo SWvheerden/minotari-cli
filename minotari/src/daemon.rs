@@ -178,6 +178,7 @@ impl Daemon {
             enabled: webhook_url.is_some() && webhook_secret.is_some(),
             secret: webhook_secret.map(Zeroizing::new),
             send_only_event_types: send_only_event_types.clone(),
+            url: webhook_url.clone(),
         };
         let webhook_trigger_config = webhook_url.map(|url| WebhookTriggerConfig {
             url,

@@ -178,6 +178,17 @@ pub fn validate_seconds_to_lock(seconds_to_lock_utxos: u64) -> Result<(), Invali
     Ok(())
 }
 
+/// The account's outputs stored before this version have not been checked for ones the wallet cannot spend alone
+/// (see `scan::check_stored_outputs`), so none of them may be locked yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "The outputs of account {account_id} have not been checked yet for ones this wallet cannot spend alone. Run a \
+     scan, or a command that takes the wallet password, first."
+)]
+pub struct ExclusiveSpendCheckPending {
+    pub account_id: i64,
+}
+
 /// The lowest fee per gram the wallet sends with.
 ///
 /// A base node's mempool refuses a transaction whose total fee is below its
@@ -608,6 +619,10 @@ impl FundLocker {
         // check above but before we acquired the write lock.
         if let Replay::Existing(response) = resolve_replay(&transaction, &idempotency, account_id)? {
             return Ok(*response);
+        }
+        // Selection must not see an output stored before the exclusive-spend check ran
+        if !db::is_exclusive_spend_checked(&transaction, account_id)? {
+            return Err(ExclusiveSpendCheckPending { account_id }.into());
         }
 
         let input_selector = InputSelector::new(account_id, confirmation_window);
