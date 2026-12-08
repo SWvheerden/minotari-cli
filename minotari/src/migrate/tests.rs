@@ -406,7 +406,7 @@ fn migration_skips_unspent_outputs_the_wallet_cannot_spend_alone() {
     let mut pooled = pool.get().unwrap();
     let account = crate::db::get_account_by_name(&pooled, "imported").unwrap().unwrap();
     assert_eq!(
-        crate::check_stored_outputs(&mut pooled, &account, DEST_PASSPHRASE).unwrap(),
+        crate::check_stored_outputs(&mut pooled, &account, DEST_PASSPHRASE, None).unwrap(),
         0
     );
     let imported_status: String = conn

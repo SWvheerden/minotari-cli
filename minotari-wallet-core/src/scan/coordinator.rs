@@ -232,7 +232,12 @@ impl ScanCoordinator {
     ) -> Result<Option<AccountSyncTarget>, ScanError> {
         let key_manager = account.get_key_manager(password)?;
         let view_key = key_manager.get_private_view_key();
-        super::exclusive_spend_migration::invalidate_not_exclusively_spendable_outputs(conn, account.id, &key_manager)?;
+        super::exclusive_spend_migration::invalidate_not_exclusively_spendable_outputs(
+            conn,
+            account.id,
+            &key_manager,
+            self.webhook_config.as_ref(),
+        )?;
         let reorg_result = unless_cancelled(
             cancel,
             reorg::handle_reorgs(scanner, conn, account.id, self.webhook_config.clone()),

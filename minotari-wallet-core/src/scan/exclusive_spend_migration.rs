@@ -15,8 +15,11 @@ use tari_transaction_components::{key_manager::TransactionKeyManagerInterface, t
 
 use crate::{
     db::{self, AccountRow, WalletDbResult},
-    models::{OutputStatus, PendingTransactionStatus},
+    models::{OutputStatus, PendingTransactionStatus, WalletEvent, WalletEventType},
+    webhooks::{WebhookTriggerConfig, utils::trigger_webhook_with_balance},
 };
+
+const NOT_EXCLUSIVE_REASON: &str = "an output cannot be spent by this wallet alone";
 
 #[derive(Deserialize)]
 struct StoredOutputRow {
@@ -38,26 +41,33 @@ fn is_checked(conn: &Connection, account_id: i64) -> WalletDbResult<bool> {
 
 /// Runs [`invalidate_not_exclusively_spendable_outputs`] for `account` unless it already ran, loading the account's
 /// keys only if it has not.
-pub fn check_stored_outputs(conn: &mut Connection, account: &AccountRow, password: &str) -> WalletDbResult<usize> {
+pub fn check_stored_outputs(
+    conn: &mut Connection,
+    account: &AccountRow,
+    password: &str,
+    webhook_config: Option<&WebhookTriggerConfig>,
+) -> WalletDbResult<usize> {
     if is_checked(conn, account.id)? {
         return Ok(0);
     }
     let key_manager = account.get_key_manager(password)?;
-    invalidate_not_exclusively_spendable_outputs(conn, account.id, &key_manager)
+    invalidate_not_exclusively_spendable_outputs(conn, account.id, &key_manager, webhook_config)
 }
 
 /// Marks every output of `account_id` that this wallet cannot spend alone, and that could still be or become unspent,
-/// as `INVALID`, and rejects each history entry whose received outputs are now all invalid. Returns how many outputs
-/// were marked.
+/// as `INVALID`, and rejects each history entry whose received outputs are now all invalid. Each change is recorded as
+/// a wallet event and sent to `webhook_config`. Returns how many outputs were marked.
 ///
 /// Outputs the wallet has already spent are left alone. A locked one is invalidated too and the still-pending send
 /// holding it is cancelled, so neither releasing nor retrying that send brings it back. One locked by a send past
-/// pending is left alone, since that send may already be on its way to the chain and settles by matching its inputs;
-/// the account then stays unchecked so a later run sees the output again once the send is done with it.
+/// pending that can still land is left alone, since that send may already be on its way to the chain and settles by
+/// matching its inputs; the account then stays unchecked so a later run sees the output again once the send is done
+/// with it.
 pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInterface>(
     conn: &mut Connection,
     account_id: i64,
     key_manager: &KM,
+    webhook_config: Option<&WebhookTriggerConfig>,
 ) -> WalletDbResult<usize> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if is_checked(&tx, account_id)? {
@@ -81,13 +91,8 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
         from_rows::<StoredOutputRow>(rows).collect::<Result<Vec<_>, _>>()?
     };
 
-    let history = db::receiving_displayed_transactions(&tx, account_id)?;
-    let entry_of: HashMap<FixedHash, TxId> = history
-        .iter()
-        .flat_map(|(id, hashes)| hashes.iter().map(move |hash| (*hash, *id)))
-        .collect();
-    let mut touched_entries = HashSet::new();
-    let mut invalidated = 0usize;
+    let mut events = Vec::new();
+    let mut invalidated = Vec::new();
     let mut left_to_sends = 0usize;
     let mut cancelled_sends = HashSet::new();
     for row in rows {
@@ -110,22 +115,37 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
         let lock_holder = row
             .locked_by_request_id
             .filter(|_| row.status == OutputStatus::Locked.to_string());
-        // A send still pending cannot be built or retried without it, so it is cancelled
         if let Some(request_id) = &lock_holder
             && !cancelled_sends.contains(request_id)
-            && !db::update_pending_transaction_status_if(
+        {
+            // A send still pending cannot be built or retried without it, so it is cancelled
+            if db::update_pending_transaction_status_if(
                 &tx,
                 request_id,
                 &PendingTransactionStatus::Pending,
                 PendingTransactionStatus::Cancelled,
-            )?
-        {
-            warn!(
-                output_id = row.id;
-                "Exclusive spend check: output cannot be spent by this wallet alone but a send is using it; leaving it"
-            );
-            left_to_sends = left_to_sends.saturating_add(1);
-            continue;
+            )? {
+                events.push(WalletEvent {
+                    id: 0,
+                    account_id,
+                    event_type: WalletEventType::PendingTransactionCancelled {
+                        tx_id: request_id.clone(),
+                        reason: NOT_EXCLUSIVE_REASON.to_string(),
+                    },
+                    description: format!("Pending transaction {request_id} cancelled: {NOT_EXCLUSIVE_REASON}"),
+                });
+                cancelled_sends.insert(request_id.clone());
+            } else if db::is_lock_holder_live(&tx, request_id)? {
+                warn!(
+                    output_id = row.id;
+                    "Exclusive spend check: output cannot be spent by this wallet alone but a send is using it; \
+                     leaving it"
+                );
+                left_to_sends = left_to_sends.saturating_add(1);
+                continue;
+            } else {
+                // Nothing will ever release the lock of a send that can no longer land
+            }
         }
         warn!(
             target: "audit",
@@ -135,24 +155,24 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
             "Exclusive spend check: output cannot be spent by this wallet alone"
         );
         #[allow(clippy::cast_sign_loss)]
-        db::invalidate_output(
-            &tx,
+        let mined_height = row.mined_in_block_height as u64;
+        #[allow(clippy::cast_sign_loss)]
+        db::invalidate_output(&tx, account_id, row.id, row.value as u64, mined_height)?;
+        // The closest existing event: the output is no longer part of the wallet's funds
+        events.push(WalletEvent {
+            id: 0,
             account_id,
-            row.id,
-            row.value as u64,
-            row.mined_in_block_height as u64,
-        )?;
-        cancelled_sends.extend(lock_holder);
-        match entry_of.get(&output.output_hash()) {
-            Some(entry) => {
-                touched_entries.insert(*entry);
+            event_type: WalletEventType::OutputRolledBack {
+                hash: output.output_hash(),
+                original_block_height: mined_height,
+                rolled_back_at_height: mined_height,
             },
-            None => warn!(
-                output_id = row.id;
-                "Exclusive spend check: no history entry received the invalid output"
+            description: format!(
+                "Output {} removed: {NOT_EXCLUSIVE_REASON} ({reason})",
+                output.output_hash()
             ),
-        }
-        invalidated = invalidated.saturating_add(1);
+        });
+        invalidated.push(output.output_hash());
     }
 
     // Only after every row is checked, so a cancelled send's other invalid inputs are invalidated, not released
@@ -160,17 +180,14 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
         db::unlock_outputs_for_request(&tx, request_id)?;
     }
 
-    let invalid = invalid_output_hashes(&tx, account_id)?;
-    for entry in touched_entries {
-        if history
-            .get(&entry)
-            .is_some_and(|hashes| hashes.iter().all(|hash| invalid.contains(hash)))
-        {
-            db::mark_displayed_transaction_rejected(&tx, entry)?;
-        } else {
-            // shortcut: the entry keeps its full amount, including the invalid output's; adjust it if partly invalid
-            // entries turn up in practice
-            warn!("Exclusive spend check: a history entry received both valid and invalid outputs; leaving it");
+    if !invalidated.is_empty() {
+        events.extend(reject_invalid_history(&tx, account_id, &invalidated)?);
+    }
+
+    for event in &mut events {
+        event.id = db::insert_wallet_event(&tx, account_id, event)?;
+        if let Some(config) = webhook_config {
+            trigger_webhook_with_balance(&tx, account_id, event.id, event, config)?;
         }
     }
 
@@ -183,11 +200,59 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
     tx.commit()?;
     info!(
         account_id = account_id,
-        invalidated = invalidated,
+        invalidated = invalidated.len(),
         left_to_sends = left_to_sends;
         "Exclusive spend check complete"
     );
-    Ok(invalidated)
+    Ok(invalidated.len())
+}
+
+/// Rejects each history entry that received one of `invalidated` and whose received outputs are now all invalid,
+/// returning an event for each.
+fn reject_invalid_history(
+    conn: &Connection,
+    account_id: i64,
+    invalidated: &[FixedHash],
+) -> WalletDbResult<Vec<WalletEvent>> {
+    let history = db::receiving_displayed_transactions(conn, account_id)?;
+    let entry_of: HashMap<FixedHash, TxId> = history
+        .iter()
+        .flat_map(|(id, hashes)| hashes.iter().map(move |hash| (*hash, *id)))
+        .collect();
+    let mut touched_entries = HashSet::new();
+    for hash in invalidated {
+        match entry_of.get(hash) {
+            Some(entry) => {
+                touched_entries.insert(*entry);
+            },
+            None => warn!("Exclusive spend check: no history entry received an invalid output"),
+        }
+    }
+
+    let invalid = invalid_output_hashes(conn, account_id)?;
+    let mut events = Vec::new();
+    for entry in touched_entries {
+        if history
+            .get(&entry)
+            .is_some_and(|hashes| hashes.iter().all(|hash| invalid.contains(hash)))
+        {
+            db::mark_displayed_transaction_rejected(conn, entry)?;
+            events.push(WalletEvent {
+                id: 0,
+                account_id,
+                event_type: WalletEventType::TransactionRejected {
+                    tx_id: entry,
+                    reason: NOT_EXCLUSIVE_REASON.to_string(),
+                },
+                description: format!("Transaction {entry} rejected: {NOT_EXCLUSIVE_REASON}"),
+            });
+        } else {
+            // shortcut: the entry keeps its full amount, including the invalid output's; adjust it if partly invalid
+            // entries turn up in practice
+            warn!("Exclusive spend check: a history entry received both valid and invalid outputs; leaving it");
+        }
+    }
+    Ok(events)
 }
 
 /// The hashes of the account's outputs marked `INVALID`, in this run or an earlier one.
@@ -344,6 +409,15 @@ mod tests {
             .status
     }
 
+    fn event_types(conn: &Connection, account_id: i64) -> Vec<String> {
+        conn.prepare("SELECT event_type FROM events WHERE account_id = ?1 ORDER BY id")
+            .unwrap()
+            .query_map([account_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     fn setup() -> (
         tempfile::TempDir,
         crate::db::SqlitePool,
@@ -388,7 +462,7 @@ mod tests {
         assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(80_000));
 
         assert_eq!(
-            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager).unwrap(),
+            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager, None).unwrap(),
             2
         );
         assert_eq!(status_of(&conn, payment), ("UNSPENT".to_string(), false));
@@ -398,6 +472,10 @@ mod tests {
         assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(10_000));
         assert_eq!(entry_status(&conn, all_invalid), TransactionDisplayStatus::Rejected);
         assert_ne!(entry_status(&conn, partly_invalid), TransactionDisplayStatus::Rejected);
+        assert_eq!(
+            event_types(&conn, account.id),
+            vec!["OutputRolledBack", "OutputRolledBack", "TransactionRejected"]
+        );
 
         // It runs once per account
         insert_credited_output(
@@ -409,12 +487,14 @@ mod tests {
             3,
             OutputStatus::Unspent,
         );
-        assert_eq!(check_stored_outputs(&mut conn, &account, "pass").unwrap(), 0);
+        assert_eq!(check_stored_outputs(&mut conn, &account, "pass", None).unwrap(), 0);
     }
 
     #[test]
     fn an_output_a_send_past_pending_is_using_waits_for_a_later_run() {
-        use crate::db::{create_pending_transaction, lock_output, update_pending_transaction_status};
+        use crate::db::{
+            create_completed_transaction, create_pending_transaction, lock_output, update_pending_transaction_status,
+        };
         use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
 
         let (_temp, pool, account, key_manager) = setup();
@@ -448,9 +528,10 @@ mod tests {
         lock_output(&conn, clawback, &reservation, Utc::now()).unwrap();
         // The send was claimed for broadcast and settles by matching its input
         update_pending_transaction_status(&conn, &reservation, PendingTransactionStatus::Completed).unwrap();
+        create_completed_transaction(&conn, account.id, &reservation, &[1u8; 32], &[], None, TxId::from(7u64)).unwrap();
 
         assert_eq!(
-            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager).unwrap(),
+            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager, None).unwrap(),
             0
         );
         assert_eq!(status_of(&conn, clawback), ("LOCKED".to_string(), false));
@@ -458,7 +539,7 @@ mod tests {
 
         // Once the send lets it go, the next run takes it out
         unlock_outputs_for_request(&conn, &reservation).unwrap();
-        assert_eq!(check_stored_outputs(&mut conn, &account, "pass").unwrap(), 1);
+        assert_eq!(check_stored_outputs(&mut conn, &account, "pass", None).unwrap(), 1);
         assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
         assert!(is_checked(&conn, account.id).unwrap());
     }
@@ -518,12 +599,16 @@ mod tests {
         }
 
         assert_eq!(
-            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager).unwrap(),
+            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager, None).unwrap(),
             2
         );
         assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
         assert_eq!(status_of(&conn, other_clawback), ("INVALID".to_string(), true));
         assert!(is_checked(&conn, account.id).unwrap());
+        assert_eq!(
+            event_types(&conn, account.id),
+            vec!["PendingTransactionCancelled", "OutputRolledBack", "OutputRolledBack"]
+        );
         let reservation_status: String = conn
             .query_row(
                 "SELECT status FROM pending_transactions WHERE id = ?1",
@@ -562,5 +647,50 @@ mod tests {
                 .iter()
                 .all(|utxo| utxo.output_hash() != clawback_hash && utxo.output_hash() != other_clawback_hash)
         );
+    }
+
+    #[test]
+    fn an_output_held_by_a_send_that_can_no_longer_land_is_invalidated() {
+        use crate::db::{create_pending_transaction, lock_output, update_pending_transaction_status};
+        use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
+
+        let (_temp, pool, account, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        let (clawback, _) = insert_credited_output(
+            &conn,
+            account.id,
+            &key_manager,
+            OutputType::Standard,
+            script!(Nop).unwrap(),
+            50_000,
+            OutputStatus::Unspent,
+        );
+        let binding = IdempotencyBinding::new(
+            Some("send".to_string()),
+            IdempotencyOperation::LockFunds,
+            RequestFingerprint::new(IdempotencyOperation::LockFunds),
+        );
+        let reservation = create_pending_transaction(
+            &conn,
+            "send",
+            &binding,
+            account.id,
+            false,
+            MicroMinotari(50_000),
+            MicroMinotari(1),
+            MicroMinotari(1),
+            Utc::now() + chrono::TimeDelta::hours(1),
+        )
+        .unwrap();
+        lock_output(&conn, clawback, &reservation, Utc::now()).unwrap();
+        // The reservation expired without its lock being released
+        update_pending_transaction_status(&conn, &reservation, PendingTransactionStatus::Expired).unwrap();
+
+        assert_eq!(
+            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager, None).unwrap(),
+            1
+        );
+        assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
+        assert!(is_checked(&conn, account.id).unwrap());
     }
 }

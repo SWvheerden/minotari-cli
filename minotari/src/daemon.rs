@@ -228,7 +228,12 @@ impl Daemon {
             // Before the API serves a balance, fee estimate or send
             let mut conn = db_pool.get().map_err(|e| ScanError::DbError(e.into()))?;
             for account in db::get_accounts(&conn, None)? {
-                crate::check_stored_outputs(&mut conn, &account, &self.password)?;
+                crate::check_stored_outputs(
+                    &mut conn,
+                    &account,
+                    &self.password,
+                    self.webhook_trigger_config.as_ref(),
+                )?;
             }
         }
 

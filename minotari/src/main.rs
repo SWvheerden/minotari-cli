@@ -474,7 +474,7 @@ async fn main() -> Result<(), anyhow::Error> {
             wallet_config.apply_database(&db);
             wallet_config.apply_transaction(&tx);
 
-            check_stored_outputs_of(&wallet_config.database_path, &account_name, &security.password)?;
+            check_stored_outputs_of(&wallet_config, &account_name, &security.password)?;
             handle_create_unsigned_transaction(
                 recipient,
                 send_all,
@@ -544,7 +544,7 @@ async fn main() -> Result<(), anyhow::Error> {
             wallet_config.apply_database(&db);
             wallet_config.apply_transaction(&tx);
 
-            check_stored_outputs_of(&wallet_config.database_path, &account_name, &security.password)?;
+            check_stored_outputs_of(&wallet_config, &account_name, &security.password)?;
             validator_nodes::handle_register_validator_node(
                 vn_public_key,
                 vn_sig_nonce,
@@ -592,7 +592,7 @@ async fn main() -> Result<(), anyhow::Error> {
             wallet_config.apply_database(&db);
             wallet_config.apply_transaction(&tx);
 
-            check_stored_outputs_of(&wallet_config.database_path, &account_name, &security.password)?;
+            check_stored_outputs_of(&wallet_config, &account_name, &security.password)?;
             validator_nodes::handle_submit_validator_node_exit(
                 vn_public_key,
                 vn_sig_nonce,
@@ -755,7 +755,7 @@ async fn main() -> Result<(), anyhow::Error> {
             wallet_config.apply_node(&node);
             wallet_config.apply_burn(&burn);
 
-            check_stored_outputs_of(&wallet_config.database_path, &account_name, &security.password)?;
+            check_stored_outputs_of(&wallet_config, &account_name, &security.password)?;
             handle_burn_funds(
                 account_name,
                 amount,
@@ -778,11 +778,15 @@ async fn main() -> Result<(), anyhow::Error> {
 
 /// Takes outputs the wallet cannot spend alone out of `account_name`'s funds before coins are selected; see
 /// [`minotari_wallet_core::check_stored_outputs`].
-fn check_stored_outputs_of(database_path: &Path, account_name: &str, password: &str) -> Result<(), anyhow::Error> {
-    let pool = init_db(database_path.to_path_buf())?;
+fn check_stored_outputs_of(config: &WalletConfig, account_name: &str, password: &str) -> Result<(), anyhow::Error> {
+    let pool = init_db(config.database_path.clone())?;
     let mut conn = pool.get()?;
+    let webhook_config = config.webhook.url.clone().map(|url| WebhookTriggerConfig {
+        url,
+        send_only_event_types: config.webhook.send_only_event_types.clone(),
+    });
     if let Some(account) = db::get_account_by_name(&conn, account_name)? {
-        minotari_wallet_core::check_stored_outputs(&mut conn, &account, password)?;
+        minotari_wallet_core::check_stored_outputs(&mut conn, &account, password, webhook_config.as_ref())?;
     }
     Ok(())
 }
