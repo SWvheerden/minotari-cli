@@ -89,6 +89,7 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
     let mut touched_entries = HashSet::new();
     let mut invalidated = 0usize;
     let mut left_to_sends = 0usize;
+    let mut cancelled_sends = HashSet::new();
     for row in rows {
         // A row that cannot be checked is left as it is rather than blocking every later scan
         let checked = serde_json::from_str::<WalletOutput>(&row.wallet_output_json)
@@ -111,6 +112,7 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
             .filter(|_| row.status == OutputStatus::Locked.to_string());
         // A send still pending cannot be built or retried without it, so it is cancelled
         if let Some(request_id) = &lock_holder
+            && !cancelled_sends.contains(request_id)
             && !db::update_pending_transaction_status_if(
                 &tx,
                 request_id,
@@ -140,10 +142,7 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
             row.value as u64,
             row.mined_in_block_height as u64,
         )?;
-        // The cancelled send's other inputs go back to the wallet
-        if let Some(request_id) = &lock_holder {
-            db::unlock_outputs_for_request(&tx, request_id)?;
-        }
+        cancelled_sends.extend(lock_holder);
         match entry_of.get(&output.output_hash()) {
             Some(entry) => {
                 touched_entries.insert(*entry);
@@ -154,6 +153,11 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
             ),
         }
         invalidated = invalidated.saturating_add(1);
+    }
+
+    // Only after every row is checked, so a cancelled send's other invalid inputs are invalidated, not released
+    for request_id in &cancelled_sends {
+        db::unlock_outputs_for_request(&tx, request_id)?;
     }
 
     let invalid = invalid_output_hashes(&tx, account_id)?;
@@ -486,6 +490,7 @@ mod tests {
         };
         let (payment, _) = insert(own_key, 1_000);
         let (clawback, clawback_hash) = insert(script!(Nop).unwrap(), 50_000);
+        let (other_clawback, other_clawback_hash) = insert(script!(Nop).unwrap(), 20_000);
 
         // A send that reserved both
         let binding = |key: &str| {
@@ -502,20 +507,23 @@ mod tests {
             &binding("send"),
             account.id,
             false,
-            MicroMinotari(51_000),
+            MicroMinotari(71_000),
             MicroMinotari(1),
             MicroMinotari(1),
             expires_at,
         )
         .unwrap();
-        for output_id in [payment, clawback] {
+        for output_id in [payment, clawback, other_clawback] {
             lock_output(&conn, output_id, &reservation, Utc::now()).unwrap();
         }
 
         assert_eq!(
             invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager).unwrap(),
-            1
+            2
         );
+        assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
+        assert_eq!(status_of(&conn, other_clawback), ("INVALID".to_string(), true));
+        assert!(is_checked(&conn, account.id).unwrap());
         let reservation_status: String = conn
             .query_row(
                 "SELECT status FROM pending_transactions WHERE id = ?1",
@@ -548,6 +556,11 @@ mod tests {
         let retry = lock(&mut conn, "send").unwrap_err().to_string();
         assert!(retry.contains("no longer active"), "{retry}");
         let locked = lock(&mut conn, "another send").unwrap();
-        assert!(locked.utxos.iter().all(|utxo| utxo.output_hash() != clawback_hash));
+        assert!(
+            locked
+                .utxos
+                .iter()
+                .all(|utxo| utxo.output_hash() != clawback_hash && utxo.output_hash() != other_clawback_hash)
+        );
     }
 }
