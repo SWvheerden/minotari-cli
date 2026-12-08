@@ -36,6 +36,37 @@ fn is_checked(conn: &Connection, account_id: i64) -> WalletDbResult<bool> {
     )?)
 }
 
+/// How many stored outputs the check reads at a time.
+#[cfg(not(test))]
+const PAGE_SIZE: i64 = 500;
+#[cfg(test)]
+const PAGE_SIZE: i64 = 2;
+
+/// The next page of the account's outputs that could still be or become unspent, with ids above `after_id`, in id
+/// order.
+fn stored_outputs_page(conn: &Connection, account_id: i64, after_id: i64) -> WalletDbResult<Vec<StoredOutputRow>> {
+    let mut stmt = conn.prepare_cached(
+        r#"
+        SELECT id, value, status, locked_by_request_id, mined_in_block_height, wallet_output_json
+        FROM outputs
+        WHERE account_id = :account_id AND status IN (:unspent, :locked, :spent_unconfirmed, :spent)
+          AND deleted_at IS NULL AND id > :after_id
+        ORDER BY id
+        LIMIT :page_size
+        "#,
+    )?;
+    let rows = stmt.query(named_params! {
+        ":account_id": account_id,
+        ":unspent": OutputStatus::Unspent.to_string(),
+        ":locked": OutputStatus::Locked.to_string(),
+        ":spent_unconfirmed": OutputStatus::SpentUnconfirmed.to_string(),
+        ":spent": OutputStatus::Spent.to_string(),
+        ":after_id": after_id,
+        ":page_size": PAGE_SIZE,
+    })?;
+    Ok(from_rows::<StoredOutputRow>(rows).collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Runs [`invalidate_not_exclusively_spendable_outputs`] for `account` unless it already ran, loading the account's
 /// keys only if it has not.
 pub fn check_stored_outputs(
@@ -71,120 +102,111 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
         return Ok(0);
     }
 
-    let rows = {
-        let mut stmt = tx.prepare(
-            r#"
-            SELECT id, value, status, locked_by_request_id, mined_in_block_height, wallet_output_json
-            FROM outputs
-            WHERE account_id = :account_id AND status IN (:unspent, :locked, :spent_unconfirmed, :spent)
-              AND deleted_at IS NULL
-            "#,
-        )?;
-        let rows = stmt.query(named_params! {
-            ":account_id": account_id,
-            ":unspent": OutputStatus::Unspent.to_string(),
-            ":locked": OutputStatus::Locked.to_string(),
-            ":spent_unconfirmed": OutputStatus::SpentUnconfirmed.to_string(),
-            ":spent": OutputStatus::Spent.to_string(),
-        })?;
-        from_rows::<StoredOutputRow>(rows).collect::<Result<Vec<_>, _>>()?
-    };
-
     let mut events = Vec::new();
     let mut invalidated = Vec::new();
     let mut left_to_sends = 0usize;
     let mut cancelled_sends = HashSet::new();
-    for row in rows {
-        // A row that cannot be checked is left as it is rather than blocking every later scan
-        let checked = serde_json::from_str::<WalletOutput>(&row.wallet_output_json)
-            .map_err(|e| e.to_string())
-            .and_then(|output| {
-                stored_output_exclusively_spendable(key_manager, &output)
-                    .map(|result| (output, result))
-                    .map_err(|e| e.to_string())
-            });
-        let (output, reason) = match checked {
-            Ok((_, Ok(()))) => continue,
-            Ok((output, Err(reason))) => (output, reason),
-            Err(e) => {
-                warn!(output_id = row.id, error:% = e; "Exclusive spend check: output cannot be checked; leaving it");
-                continue;
-            },
+    // Rows are read a page at a time, in id order, so a large wallet's outputs are never all held in memory. A row's
+    // decision only changes that row, so later pages are unaffected by earlier ones.
+    let mut last_id = 0i64;
+    loop {
+        let rows = stored_outputs_page(&tx, account_id, last_id)?;
+        let Some(last) = rows.last() else {
+            break;
         };
-        // A spent output stays as it is, but may not come back: whatever moves it back towards spendable invalidates it
-        // (see `db::invalidate_revived_flagged_outputs`)
-        if row.status == OutputStatus::Spent.to_string() {
-            tx.execute(
-                "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = :id",
-                named_params! { ":id": row.id },
-            )?;
-            continue;
-        }
-        let lock_holder = row
-            .locked_by_request_id
-            .filter(|_| row.status == OutputStatus::Locked.to_string());
-        if let Some(request_id) = &lock_holder
-            && !cancelled_sends.contains(request_id)
-        {
-            // A send still pending cannot be built or retried without it, so it is cancelled
-            if db::update_pending_transaction_status_if(
-                &tx,
-                request_id,
-                &PendingTransactionStatus::Pending,
-                PendingTransactionStatus::Cancelled,
-            )? {
-                events.push(WalletEvent {
-                    id: 0,
-                    account_id,
-                    event_type: WalletEventType::PendingTransactionCancelled {
-                        tx_id: request_id.clone(),
-                        reason: NOT_EXCLUSIVE_REASON.to_string(),
-                    },
-                    description: format!("Pending transaction {request_id} cancelled: {NOT_EXCLUSIVE_REASON}"),
+        last_id = last.id;
+        for row in rows {
+            // A row that cannot be checked is left as it is rather than blocking every later scan
+            let checked = serde_json::from_str::<WalletOutput>(&row.wallet_output_json)
+                .map_err(|e| e.to_string())
+                .and_then(|output| {
+                    stored_output_exclusively_spendable(key_manager, &output)
+                        .map(|result| (output, result))
+                        .map_err(|e| e.to_string())
                 });
-                cancelled_sends.insert(request_id.clone());
-            } else if db::is_lock_holder_live(&tx, request_id)? {
-                warn!(
-                    output_id = row.id;
-                    "Exclusive spend check: output cannot be spent by this wallet alone but a send is using it; \
-                     flagging it to be invalidated once the send lets it go"
-                );
+            let (output, reason) = match checked {
+                Ok((_, Ok(()))) => continue,
+                Ok((output, Err(reason))) => (output, reason),
+                Err(e) => {
+                    warn!(output_id = row.id, error:% = e; "Exclusive spend check: output cannot be checked; leaving it");
+                    continue;
+                },
+            };
+            // A spent output stays as it is, but may not come back: whatever moves it back towards spendable
+            // invalidates it (see `db::invalidate_revived_flagged_outputs`)
+            if row.status == OutputStatus::Spent.to_string() {
                 tx.execute(
                     "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = :id",
                     named_params! { ":id": row.id },
                 )?;
-                left_to_sends = left_to_sends.saturating_add(1);
                 continue;
-            } else {
-                // Nothing will ever release the lock of a send that can no longer land
             }
+            let lock_holder = row
+                .locked_by_request_id
+                .filter(|_| row.status == OutputStatus::Locked.to_string());
+            if let Some(request_id) = &lock_holder
+                && !cancelled_sends.contains(request_id)
+            {
+                // A send still pending cannot be built or retried without it, so it is cancelled
+                if db::update_pending_transaction_status_if(
+                    &tx,
+                    request_id,
+                    &PendingTransactionStatus::Pending,
+                    PendingTransactionStatus::Cancelled,
+                )? {
+                    events.push(WalletEvent {
+                        id: 0,
+                        account_id,
+                        event_type: WalletEventType::PendingTransactionCancelled {
+                            tx_id: request_id.clone(),
+                            reason: NOT_EXCLUSIVE_REASON.to_string(),
+                        },
+                        description: format!("Pending transaction {request_id} cancelled: {NOT_EXCLUSIVE_REASON}"),
+                    });
+                    cancelled_sends.insert(request_id.clone());
+                } else if db::is_lock_holder_live(&tx, request_id)? {
+                    warn!(
+                        output_id = row.id;
+                        "Exclusive spend check: output cannot be spent by this wallet alone but a send is using it; \
+                         flagging it to be invalidated once the send lets it go"
+                    );
+                    tx.execute(
+                        "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = :id",
+                        named_params! { ":id": row.id },
+                    )?;
+                    left_to_sends = left_to_sends.saturating_add(1);
+                    continue;
+                } else {
+                    // Nothing will ever release the lock of a send that can no longer land
+                }
+            }
+            warn!(
+                target: "audit",
+                account_id = account_id,
+                output_id = row.id,
+                reason:% = reason;
+                "Exclusive spend check: output cannot be spent by this wallet alone"
+            );
+            #[allow(clippy::cast_sign_loss)]
+            let mined_height = row.mined_in_block_height as u64;
+            #[allow(clippy::cast_sign_loss)]
+            db::invalidate_output(&tx, account_id, row.id, row.value as u64, mined_height)?;
+            // The closest existing event: the output is no longer part of the wallet's funds
+            events.push(WalletEvent {
+                id: 0,
+                account_id,
+                event_type: WalletEventType::OutputRolledBack {
+                    hash: output.output_hash(),
+                    original_block_height: mined_height,
+                    rolled_back_at_height: mined_height,
+                },
+                description: format!(
+                    "Output {} removed: {NOT_EXCLUSIVE_REASON} ({reason})",
+                    output.output_hash()
+                ),
+            });
+            invalidated.push(output.output_hash());
         }
-        warn!(
-            target: "audit",
-            account_id = account_id,
-            output_id = row.id,
-            reason:% = reason;
-            "Exclusive spend check: output cannot be spent by this wallet alone"
-        );
-        #[allow(clippy::cast_sign_loss)]
-        let mined_height = row.mined_in_block_height as u64;
-        #[allow(clippy::cast_sign_loss)]
-        db::invalidate_output(&tx, account_id, row.id, row.value as u64, mined_height)?;
-        // The closest existing event: the output is no longer part of the wallet's funds
-        events.push(WalletEvent {
-            id: 0,
-            account_id,
-            event_type: WalletEventType::OutputRolledBack {
-                hash: output.output_hash(),
-                original_block_height: mined_height,
-                rolled_back_at_height: mined_height,
-            },
-            description: format!(
-                "Output {} removed: {NOT_EXCLUSIVE_REASON} ({reason})",
-                output.output_hash()
-            ),
-        });
-        invalidated.push(output.output_hash());
     }
 
     if !invalidated.is_empty() {
@@ -440,6 +462,56 @@ mod tests {
             OutputStatus::Unspent,
         );
         assert_eq!(check_stored_outputs(&mut conn, &account, "pass", None).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_check_reads_outputs_a_page_at_a_time_and_sees_them_all() {
+        let (_temp, pool, account, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        let own_key = || push_pubkey_script(&key_manager.get_spend_key().pub_key);
+        let mut clawbacks = Vec::new();
+        let mut payments = Vec::new();
+        // Interleaved across several pages
+        // Each value is distinct: the helper derives the row's tx_id from it
+        for i in 0..PAGE_SIZE.saturating_mul(2).saturating_add(1) {
+            let i = u64::try_from(i).unwrap();
+            let insert = |script, value| {
+                insert_credited_output(
+                    &conn,
+                    account.id,
+                    &key_manager,
+                    OutputType::Standard,
+                    script,
+                    value,
+                    OutputStatus::Unspent,
+                )
+                .0
+            };
+            clawbacks.push(insert(script!(Nop).unwrap(), 50_000 + i));
+            payments.push(insert(own_key(), 1_000 + i));
+        }
+        let (spent, _) = insert_credited_output(
+            &conn,
+            account.id,
+            &key_manager,
+            OutputType::Standard,
+            script!(Nop).unwrap(),
+            7_000,
+            OutputStatus::Spent,
+        );
+
+        assert_eq!(
+            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager, None).unwrap(),
+            clawbacks.len()
+        );
+        for clawback in clawbacks {
+            assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
+        }
+        for payment in &payments {
+            assert_eq!(status_of(&conn, *payment), ("UNSPENT".to_string(), false));
+        }
+        assert!(is_flagged(&conn, spent));
+        assert!(is_checked(&conn, account.id).unwrap());
     }
 
     /// A clawback output credited and received by a history entry, locked by a send that was claimed for broadcast

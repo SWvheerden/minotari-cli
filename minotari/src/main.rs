@@ -714,6 +714,10 @@ async fn main() -> Result<(), anyhow::Error> {
             println!("  Source balance         : {} uT", report.source_balance.as_u64());
             println!("  Imported balance       : {} uT", report.net_balance().as_u64());
             println!(
+                "  Not spendable alone    : {} uT (left behind, not in either balance)",
+                report.value_not_exclusively_spendable.as_u64()
+            );
+            println!(
                 "  Balance match          : {}",
                 if report.balance_match { "YES" } else { "NO" }
             );

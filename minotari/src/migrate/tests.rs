@@ -399,6 +399,9 @@ fn migration_skips_unspent_outputs_the_wallet_cannot_spend_alone() {
     assert_eq!(report.outputs_migrated, 2);
     assert_eq!(report.outputs_skipped, 2);
     assert_eq!(report.balance_credit, MicroMinotari(5_000));
+    // The clawback and the multisig import are left behind, and the report says how much they held
+    assert_eq!(report.value_not_exclusively_spendable, MicroMinotari(58_000));
+    assert!(report.balance_match);
     let conn = Connection::open(&dest_db).expect("open destination");
 
     // The one-time check of stored outputs does not undo the import exception
@@ -480,6 +483,8 @@ fn migration_flags_spent_outputs_the_wallet_cannot_spend_alone() {
     assert_eq!(report.outputs_migrated, 2);
     assert_eq!(report.spent_outputs_count, 2);
     assert!(report.balance_match);
+    // A flagged spent output held no unspent value, so nothing is left behind
+    assert_eq!(report.value_not_exclusively_spendable, MicroMinotari(0));
     let conn = Connection::open(&dest_db).expect("open destination");
     let row = |hash: Vec<u8>| -> (String, bool) {
         conn.query_row(

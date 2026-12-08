@@ -104,6 +104,10 @@ pub struct MigrationReport {
     /// Sum of unspent values read from the source wallet. Computed before
     /// any writes; lets the caller cross-check `net_balance()` matches.
     pub source_balance: MicroMinotari,
+    /// Value of the unspent source outputs left behind because this wallet
+    /// cannot spend them alone. Not part of `source_balance`, so
+    /// `balance_match` does not show it.
+    pub value_not_exclusively_spendable: MicroMinotari,
     /// True iff `net_balance() == source_balance`. Useful as a single
     /// migration health check, especially in `--dry-run` mode.
     pub balance_match: bool,
@@ -326,6 +330,8 @@ fn migrate_in_transaction(
                     "Migration: skipping an output this wallet cannot spend alone"
                 );
                 report.outputs_skipped = report.outputs_skipped.saturating_add(1);
+                report.value_not_exclusively_spendable =
+                    report.value_not_exclusively_spendable.saturating_add(converted.value);
                 not_received_tx_ids.extend(converted.received_in_tx_id);
                 continue;
             },
