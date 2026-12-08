@@ -5,20 +5,21 @@
 
 use log::{info, warn};
 use minotari_scanning::exclusive_spend::stored_output_exclusively_spendable;
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, TransactionBehavior, named_params};
 use serde::Deserialize;
 use serde_rusqlite::from_rows;
 use tari_transaction_components::{key_manager::TransactionKeyManagerInterface, transaction_components::WalletOutput};
 
 use crate::{
     db::{self, AccountRow, WalletDbResult},
-    models::OutputStatus,
+    models::{OutputStatus, PendingTransactionStatus},
 };
 
 #[derive(Deserialize)]
 struct StoredOutputRow {
     id: i64,
     value: i64,
+    locked_by_request_id: Option<String>,
     mined_in_block_height: i64,
     wallet_output_json: String,
 }
@@ -42,14 +43,14 @@ pub fn check_stored_outputs(conn: &mut Connection, account: &AccountRow, passwor
 }
 
 /// Marks every output of `account_id` that this wallet cannot spend alone, and that could still be or become unspent,
-/// as `INVALID`, once per account. Outputs the wallet has already spent are left alone; a locked one is invalidated
-/// too, so releasing its lock cannot put it back. Returns how many were marked.
+/// as `INVALID`, once per account. Outputs the wallet has already spent are left alone. A locked one is invalidated
+/// too and the still-pending send holding it is cancelled, so neither releasing nor retrying that send brings it back. Returns how many were marked.
 pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInterface>(
     conn: &mut Connection,
     account_id: i64,
     key_manager: &KM,
 ) -> WalletDbResult<usize> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if is_checked(&tx, account_id)? {
         return Ok(0);
     }
@@ -57,7 +58,7 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
     let rows = {
         let mut stmt = tx.prepare(
             r#"
-            SELECT id, value, mined_in_block_height, wallet_output_json
+            SELECT id, value, locked_by_request_id, mined_in_block_height, wallet_output_json
             FROM outputs
             WHERE account_id = :account_id AND status IN (:unspent, :locked, :spent_unconfirmed) AND deleted_at IS NULL
             "#,
@@ -71,6 +72,7 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
         from_rows::<StoredOutputRow>(rows).collect::<Result<Vec<_>, _>>()?
     };
 
+    let history = db::receiving_displayed_transaction_ids(&tx, account_id)?;
     let mut invalidated = 0usize;
     for row in rows {
         // A row that cannot be checked is left as it is rather than blocking every later scan
@@ -104,9 +106,20 @@ pub fn invalidate_not_exclusively_spendable_outputs<KM: TransactionKeyManagerInt
             row.value as u64,
             row.mined_in_block_height as u64,
         )?;
-        match db::find_receiving_displayed_transaction_id(&tx, account_id, &output.output_hash())? {
+        // A send still holding it as an input cannot be built or retried; its other inputs go back to the wallet
+        if let Some(request_id) = row.locked_by_request_id
+            && db::update_pending_transaction_status_if(
+                &tx,
+                &request_id,
+                &PendingTransactionStatus::Pending,
+                PendingTransactionStatus::Cancelled,
+            )?
+        {
+            db::unlock_outputs_for_request(&tx, &request_id)?;
+        }
+        match history.get(&output.output_hash()) {
             Some(tx_id) => {
-                db::mark_displayed_transaction_rejected(&tx, tx_id)?;
+                db::mark_displayed_transaction_rejected(&tx, *tx_id)?;
             },
             None => warn!(
                 output_id = row.id;
@@ -310,5 +323,102 @@ mod tests {
             OutputStatus::Unspent,
         );
         assert_eq!(check_stored_outputs(&mut conn, &account, "pass").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_send_holding_an_invalid_output_is_cancelled_and_never_hands_it_back() {
+        use crate::{
+            db::{create_pending_transaction, fetch_outputs_by_lock_request_id, insert_scanned_tip_block, lock_output},
+            transactions::{
+                fund_locker::FundLocker,
+                idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint},
+            },
+        };
+
+        let temp = tempdir().unwrap();
+        let pool = init_db(temp.path().join("test.db")).unwrap();
+        let mut conn = pool.get().unwrap();
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+        create_account(&conn, "test", &wallet, "pass").unwrap();
+        let account = get_account_by_name(&conn, "test").unwrap().unwrap();
+        insert_scanned_tip_block(&conn, account.id, 200, &[0u8; 32]).unwrap();
+        let key_manager = account.get_key_manager("pass").unwrap();
+        let own_key = push_pubkey_script(&key_manager.get_spend_key().pub_key);
+        let insert = |script, value| {
+            insert_credited_output(
+                &conn,
+                account.id,
+                &key_manager,
+                OutputType::Standard,
+                script,
+                value,
+                OutputStatus::Unspent,
+            )
+        };
+        let (payment, _) = insert(own_key, 1_000);
+        let (clawback, clawback_hash) = insert(script!(Nop).unwrap(), 50_000);
+
+        // A send that reserved both
+        let binding = |key: &str| {
+            IdempotencyBinding::new(
+                Some(key.to_string()),
+                IdempotencyOperation::LockFunds,
+                RequestFingerprint::new(IdempotencyOperation::LockFunds),
+            )
+        };
+        let expires_at = Utc::now() + chrono::TimeDelta::hours(1);
+        let reservation = create_pending_transaction(
+            &conn,
+            "send",
+            &binding("send"),
+            account.id,
+            false,
+            MicroMinotari(51_000),
+            MicroMinotari(1),
+            MicroMinotari(1),
+            expires_at,
+        )
+        .unwrap();
+        for output_id in [payment, clawback] {
+            lock_output(&conn, output_id, &reservation, Utc::now()).unwrap();
+        }
+
+        assert_eq!(
+            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager).unwrap(),
+            1
+        );
+        let reservation_status: String = conn
+            .query_row(
+                "SELECT status FROM pending_transactions WHERE id = ?1",
+                [&reservation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reservation_status, PendingTransactionStatus::Cancelled.to_string());
+        assert_eq!(status_of(&conn, payment), ("UNSPENT".to_string(), false));
+        assert!(
+            fetch_outputs_by_lock_request_id(&conn, &reservation)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Retrying the send is refused, and a new send never selects the clawback output
+        let lock = |conn: &mut Connection, key: &str| {
+            FundLocker::new().lock(
+                conn,
+                account.id,
+                MicroMinotari(500),
+                1,
+                MicroMinotari(1),
+                Some(1000),
+                binding(key),
+                3600,
+                0,
+            )
+        };
+        let retry = lock(&mut conn, "send").unwrap_err().to_string();
+        assert!(retry.contains("no longer active"), "{retry}");
+        let locked = lock(&mut conn, "another send").unwrap();
+        assert!(locked.utxos.iter().all(|utxo| utxo.output_hash() != clawback_hash));
     }
 }

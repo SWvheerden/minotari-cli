@@ -123,7 +123,7 @@ pub(crate) fn build_vn_pay_to_self_tx(
         &[payment_recipient],
         memo,
         sender_address,
-        payload_lifetime(conn, &locked_funds.reservation_id)?,
+        locked_funds.expires_at.map(payload_lifetime),
     )
     .map_err(map_change_required_error)
 }

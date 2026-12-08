@@ -411,7 +411,7 @@ impl OneSidedTransaction {
             &payment_recipients,
             main_payment_id,
             sender_address,
-            payload_lifetime(&*self.db_pool.get()?, &locked_funds.reservation_id)?,
+            locked_funds.expires_at.map(payload_lifetime),
         )
         .map_err(map_change_required_error)?;
 

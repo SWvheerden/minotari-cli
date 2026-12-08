@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::db::error::{WalletDbError, WalletDbResult};
 use crate::log::mask_amount;
 use crate::models::Id;
@@ -325,21 +327,31 @@ pub fn find_pending_outbound_by_output_hash(
     Ok(found)
 }
 
-/// The id of the account's history entry that received output `output_hash` and spent nothing, if any. Its id is
-/// not always derived from the output: a wallet migrated from the console wallet keeps the console wallet's ids.
-pub fn find_receiving_displayed_transaction_id(
+/// For each output received by one of the account's history entries that spent nothing, that entry's id. An entry's
+/// id is not always derived from its output: a wallet migrated from the console wallet keeps the console wallet's ids.
+pub fn receiving_displayed_transaction_ids(
     conn: &Connection,
     account_id: Id,
-    output_hash: &FixedHash,
-) -> WalletDbResult<Option<TxId>> {
+) -> WalletDbResult<HashMap<FixedHash, TxId>> {
     let mut stmt =
         conn.prepare_cached("SELECT transaction_json FROM displayed_transactions WHERE account_id = :account_id")?;
-    let rows = stmt.query(named_params! { ":account_id": account_id })?;
-    let found = from_rows::<TransactionJsonRow>(rows)
-        .filter_map(|res| res.ok())
-        .filter_map(|r| serde_json::from_str::<DisplayedTransaction>(&r.transaction_json).ok())
-        .find(|tx| tx.details.inputs.is_empty() && tx.details.outputs.iter().any(|output| &output.hash == output_hash));
-    Ok(found.map(|tx| tx.id))
+    let rows = stmt.query_map(named_params! { ":account_id": account_id }, |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut ids = HashMap::new();
+    for json in rows {
+        let tx = match serde_json::from_str::<DisplayedTransaction>(&json?) {
+            Ok(tx) => tx,
+            Err(e) => {
+                warn!(error:% = e; "DB: Skipping a history entry that cannot be read");
+                continue;
+            },
+        };
+        if tx.details.inputs.is_empty() {
+            ids.extend(tx.details.outputs.iter().map(|output| (output.hash, tx.id)));
+        }
+    }
+    Ok(ids)
 }
 
 /// Update an existing displayed transaction with blockchain info when it's mined.

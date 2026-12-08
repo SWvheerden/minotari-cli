@@ -369,6 +369,17 @@ pub fn find_pending_transaction_record_by_idempotency_key(
     }
 }
 
+/// When pending transaction `id`'s lock expires, if it exists.
+pub fn pending_transaction_expiry(conn: &Connection, id: &str) -> WalletDbResult<Option<DateTime<Utc>>> {
+    Ok(conn
+        .query_row(
+            "SELECT expires_at FROM pending_transactions WHERE id = :id",
+            named_params! { ":id": id },
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Rebuilds the [`LockFundsResult`] a pending transaction is currently holding.
 ///
 /// Only meaningful for a record whose scope has already been checked against the
@@ -386,6 +397,7 @@ pub fn locked_funds_for_pending_transaction(
         fee_without_change: record.fee_without_change,
         fee_with_change: record.fee_with_change,
         reservation_id: record.id.clone(),
+        expires_at: pending_transaction_expiry(conn, &record.id)?,
         created_reservation: false,
         send_all_skipped: None,
     })

@@ -1476,7 +1476,8 @@ fn reverse_output_credit(
 }
 
 /// Takes an output this wallet cannot spend alone out of its funds: its credit is reversed and the row is marked
-/// `INVALID` and soft-deleted, so no balance, selection, spend-matching or reorg query sees it again.
+/// `INVALID`, soft-deleted and released from any lock, so no balance, selection, spend-matching or reorg query sees
+/// it again.
 pub fn invalidate_output(
     conn: &Connection,
     account_id: i64,
@@ -1501,7 +1502,8 @@ pub fn invalidate_output(
         now,
     )?;
     conn.execute(
-        "UPDATE outputs SET status = :invalid, deleted_at = :now WHERE id = :id",
+        "UPDATE outputs SET status = :invalid, deleted_at = :now, locked_by_request_id = NULL, locked_at = NULL \
+         WHERE id = :id",
         named_params! {
             ":invalid": OutputStatus::Invalid.to_string(),
             ":now": now,
@@ -1983,10 +1985,15 @@ pub fn fetch_outputs_by_lock_request_id(
     conn: &Connection,
     locked_by_request_id: &str,
 ) -> WalletDbResult<Vec<DbWalletOutput>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT id, tx_id, wallet_output_json FROM outputs WHERE locked_by_request_id = :req_id")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, tx_id, wallet_output_json FROM outputs \
+         WHERE locked_by_request_id = :req_id AND deleted_at IS NULL AND status != :invalid",
+    )?;
 
-    let rows = stmt.query(named_params! { ":req_id": locked_by_request_id })?;
+    let rows = stmt.query(named_params! {
+        ":req_id": locked_by_request_id,
+        ":invalid": OutputStatus::Invalid.to_string(),
+    })?;
     let raw_rows: Vec<WalletOutputRow> = from_rows(rows).collect::<Result<Vec<_>, _>>()?;
 
     let mut outputs = Vec::new();

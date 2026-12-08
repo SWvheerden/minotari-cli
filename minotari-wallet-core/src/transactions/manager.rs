@@ -895,7 +895,7 @@ impl TransactionSender {
                 &payment_recipients,
                 main_payment_id,
                 sender_address,
-                payload_lifetime(&connection, processed_transaction.id())?,
+                db::pending_transaction_expiry(&connection, processed_transaction.id())?.map(payload_lifetime),
             )
             .map_err(map_change_required_error)?;
 

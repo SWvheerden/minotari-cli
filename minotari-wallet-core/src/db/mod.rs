@@ -99,7 +99,8 @@ pub use pending_transactions::{
     check_if_transaction_is_expired_by_idempotency_key, claim_pending_transaction_for_broadcast,
     create_pending_transaction, expire_and_unlock_pending_transaction, find_expired_pending_transactions,
     find_pending_transaction_by_idempotency_key, find_pending_transaction_record_by_idempotency_key,
-    locked_funds_for_pending_transaction, update_pending_transaction_status, update_pending_transaction_status_if,
+    locked_funds_for_pending_transaction, pending_transaction_expiry, update_pending_transaction_status,
+    update_pending_transaction_status_if,
 };
 
 mod completed_transactions;
@@ -147,14 +148,14 @@ pub use payref_history::{
 
 mod displayed_transactions;
 pub use displayed_transactions::{
-    find_pending_outbound_by_output_hash, find_receiving_displayed_transaction_id, get_displayed_transaction_by_id,
-    get_displayed_transactions_by_account, get_displayed_transactions_by_payref, get_displayed_transactions_by_status,
+    find_pending_outbound_by_output_hash, get_displayed_transaction_by_id, get_displayed_transactions_by_account,
+    get_displayed_transactions_by_payref, get_displayed_transactions_by_status,
     get_displayed_transactions_excluding_reorged, get_displayed_transactions_from_height,
     get_displayed_transactions_needing_confirmation_update, get_displayed_transactions_paginated,
     insert_displayed_transaction, mark_displayed_transaction_rejected, mark_displayed_transactions_reorganized,
-    mark_displayed_transactions_reorganized_and_return, reset_displayed_transaction_to_pending,
-    update_displayed_transaction_confirmations, update_displayed_transaction_mined,
-    update_displayed_transaction_status,
+    mark_displayed_transactions_reorganized_and_return, receiving_displayed_transaction_ids,
+    reset_displayed_transaction_to_pending, update_displayed_transaction_confirmations,
+    update_displayed_transaction_mined, update_displayed_transaction_status,
 };
 
 const DB_POOL_SIZE: u32 = 5;
