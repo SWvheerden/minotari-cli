@@ -282,36 +282,54 @@ fn migrate_in_transaction(
         };
 
         // The console wallet credited every output it could decrypt. One it has not spent is only taken on if this
-        // wallet can spend it alone.
+        // wallet can spend it alone. One it has spent is taken on with its spend, flagged so that nothing (a reorg
+        // removing the spend, a send releasing it) brings it back to the funds (see
+        // `db::invalidate_revived_flagged_outputs`).
         // An output the user imported with its keys may keep a Nop script
-        if !converted.legacy_status.is_spent()
-            && let Err(reason) = if converted.imported {
-                let output = &converted.wallet_output;
-                Ok(exclusively_spendable(
-                    output.features().output_type,
-                    output.script(),
-                    output.covenant(),
-                    SpendProvenance::UserImport,
-                ))
-            } else {
-                stored_output_exclusively_spendable(&key_manager, &converted.wallet_output)
-            }
-            .map_err(|e| {
-                anyhow!(
-                    "Failed to check whether output {} is spendable: {e}",
-                    converted.output_hash
-                )
-            })?
-        {
-            warn!(
-                target: "audit",
-                reason:% = reason;
-                "Migration: skipping an output this wallet cannot spend alone"
-            );
-            report.outputs_skipped = report.outputs_skipped.saturating_add(1);
-            not_received_tx_ids.extend(converted.received_in_tx_id);
-            continue;
+        let exclusive = if converted.imported {
+            let output = &converted.wallet_output;
+            Ok(exclusively_spendable(
+                output.features().output_type,
+                output.script(),
+                output.covenant(),
+                SpendProvenance::UserImport,
+            ))
+        } else {
+            stored_output_exclusively_spendable(&key_manager, &converted.wallet_output)
         }
+        .map_err(|e| {
+            anyhow!(
+                "Failed to check whether output {} is spendable: {e}",
+                converted.output_hash
+            )
+        });
+        let not_exclusively_spendable = match exclusive {
+            // A spent output that cannot be checked is taken on as it is, as before, rather than failing the migration
+            Err(e) if converted.legacy_status.is_spent() => {
+                warn!(error:% = e; "Migration: a spent output cannot be checked; taking it on unflagged");
+                false
+            },
+            Err(e) => return Err(e),
+            Ok(Ok(())) => false,
+            Ok(Err(reason)) if converted.legacy_status.is_spent() => {
+                warn!(
+                    target: "audit",
+                    reason:% = reason;
+                    "Migration: flagging a spent output this wallet cannot spend alone"
+                );
+                true
+            },
+            Ok(Err(reason)) => {
+                warn!(
+                    target: "audit",
+                    reason:% = reason;
+                    "Migration: skipping an output this wallet cannot spend alone"
+                );
+                report.outputs_skipped = report.outputs_skipped.saturating_add(1);
+                not_received_tx_ids.extend(converted.received_in_tx_id);
+                continue;
+            },
+        };
 
         // Pre-track the unspent value as the source-of-truth balance BEFORE
         // any insert, so we can cross-check the imported balance below
@@ -321,6 +339,13 @@ fn migrate_in_transaction(
         }
 
         let inserted_id = insert_converted_output(tx, account_id, &converted, &view_key)?;
+        if not_exclusively_spendable {
+            tx.execute(
+                "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = ?1",
+                [inserted_id],
+            )
+            .context("Failed to flag a migrated output this wallet cannot spend alone")?;
+        }
         report.outputs_migrated = report.outputs_migrated.saturating_add(1);
 
         // Index for the displayed-transactions join in step 6.

@@ -426,3 +426,91 @@ fn migration_skips_unspent_outputs_the_wallet_cannot_spend_alone() {
         .unwrap();
     assert_eq!(displayed, vec!["1".to_string()]);
 }
+
+#[test]
+fn migration_flags_spent_outputs_the_wallet_cannot_spend_alone() {
+    use tari_script::{TariScript, push_pubkey_script, script};
+    use tari_transaction_components::{
+        MicroMinotari,
+        key_manager::{
+            KeyManager, TransactionKeyManagerInterface,
+            wallet_types::{SeedWordsWallet, WalletType},
+        },
+        test_helpers::{TestParams, create_wallet_output_with_data},
+        transaction_components::{OutputFeatures, WalletOutput},
+    };
+
+    let temp = tempdir().expect("temp dir");
+    let builder = ConsoleFixtureBuilder::new(SOURCE_PASSPHRASE);
+    let key_manager = KeyManager::new(WalletType::SeedWords(
+        SeedWordsWallet::construct_new(builder.seed.clone()).unwrap(),
+    ))
+    .unwrap();
+    let fixture = builder.write(temp.path()).expect("write console fixture");
+    let output = |script: TariScript, value: u64| -> WalletOutput {
+        create_wallet_output_with_data(
+            script,
+            OutputFeatures::default(),
+            &TestParams::new(&key_manager),
+            MicroMinotari(value),
+            &key_manager,
+        )
+        .unwrap()
+    };
+    const SPENT: i32 = 1;
+    const SCANNED: i32 = 0;
+
+    let payment = output(push_pubkey_script(&key_manager.get_spend_key().pub_key), 1_000);
+    insert_test_output(&fixture.db_path, &payment, SPENT, 1, SCANNED).expect("seed spent payment");
+    let clawback = output(script!(Nop).unwrap(), 50_000);
+    insert_test_output(&fixture.db_path, &clawback, SPENT, 2, SCANNED).expect("seed spent clawback");
+
+    let dest_db = temp.path().join("destination_wallet.sqlite3");
+    let report = run_migration(MigrationOptions {
+        source_db_path: fixture.db_path,
+        source_passphrase: fixture.passphrase,
+        destination_db_path: dest_db.clone(),
+        destination_passphrase: DEST_PASSPHRASE.to_string(),
+        account_name: "spent".to_string(),
+        dry_run: false,
+    })
+    .expect("migration succeeds");
+
+    // Both are taken on with their spends, as before
+    assert_eq!(report.outputs_migrated, 2);
+    assert_eq!(report.spent_outputs_count, 2);
+    assert!(report.balance_match);
+    let conn = Connection::open(&dest_db).expect("open destination");
+    let row = |hash: Vec<u8>| -> (String, bool) {
+        conn.query_row(
+            "SELECT status, not_exclusively_spendable FROM outputs WHERE output_hash = ?1 AND deleted_at IS NULL",
+            [hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(row(payment.output_hash().to_vec()), ("SPENT".to_string(), false));
+    // The clawback is flagged, so nothing that un-spends it can bring it back to the funds
+    assert_eq!(row(clawback.output_hash().to_vec()), ("SPENT".to_string(), true));
+
+    let account_id: i64 = conn
+        .query_row("SELECT id FROM accounts WHERE friendly_name = 'spent'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let clawback_id: i64 = conn
+        .query_row(
+            "SELECT id FROM outputs WHERE output_hash = ?1",
+            [clawback.output_hash().to_vec()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let balance_before = crate::db::get_balance(&conn, account_id).unwrap().total;
+    let events = crate::db::update_output_status(&conn, clawback_id, crate::models::OutputStatus::Unspent).unwrap();
+    assert_eq!(events.len(), 1);
+    let status: String = conn
+        .query_row("SELECT status FROM outputs WHERE id = ?1", [clawback_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "INVALID");
+    assert_eq!(crate::db::get_balance(&conn, account_id).unwrap().total, balance_before);
+}

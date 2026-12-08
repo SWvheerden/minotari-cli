@@ -188,6 +188,8 @@ pub fn abandon_send(
         )
         .optional()?;
     let reconcilable = change.is_some();
+    // Recorded when an input the wallet cannot spend alone is invalidated rather than handed back
+    let mut released_events = Vec::new();
     match change {
         None if !accept_unreconcilable => return Err(AbandonSendError::NoChangeOutput { tx_id }),
         None => {},
@@ -205,7 +207,8 @@ pub fn abandon_send(
                 if db::is_lock_holder_live(&db_tx, &by)? {
                     return Err(AbandonSendError::ChangeInUse { tx_id, by });
                 }
-                db::clear_dead_lock(&db_tx, change_id)?;
+                let (_, events) = db::clear_dead_lock(&db_tx, change_id)?;
+                released_events.extend(events);
             }
         },
     }
@@ -219,7 +222,7 @@ pub fn abandon_send(
     // Before the release, which soft-deletes an `UNCONFIRMED` change: the change
     // is kept, `REJECTED`, so the scan can still recognise the send by it.
     db::mark_change_output_rejected(&db_tx, &send.pending_tx_id)?;
-    db::unlock_outputs_for_request(&db_tx, &send.pending_tx_id)?;
+    released_events.extend(db::unlock_outputs_for_request(&db_tx, &send.pending_tx_id)?);
     // An input a reorg un-spent (its spend record removed) is still marked
     // `SPENT`; it is not spent on chain, so it is handed back too.
     db_tx.execute(
@@ -231,8 +234,13 @@ pub fn abandon_send(
         "#,
         rusqlite::named_params! { ":req": send.pending_tx_id },
     )?;
-    db::invalidate_revived_flagged_outputs(&db_tx)?;
+    released_events.extend(db::invalidate_revived_flagged_outputs(&db_tx)?);
     let displayed_transaction = db::mark_displayed_transaction_rejected(&db_tx, tx_id)?;
+    if let Some(config) = webhook_config {
+        for released in &released_events {
+            trigger_webhook_with_balance(&db_tx, released.account_id, released.id, released, config)?;
+        }
+    }
 
     let mut event = WalletEvent {
         id: 0,
@@ -614,6 +622,45 @@ mod tests {
         ));
         let stored = db::get_events_by_account_id(&conn, send.account_id, 10, 0).expect("events");
         assert!(stored.iter().any(|e| e.event_type == "TransactionRejected"));
+    }
+
+    #[test]
+    fn an_abandoned_sends_input_the_wallet_cannot_spend_alone_is_invalidated_not_released() {
+        let send = send_with_attempts(MAX_BROADCAST_ATTEMPTS);
+        let conn = send.pool.get().expect("conn");
+        // The exclusive-spend check flagged the input while the send held it
+        conn.execute(
+            "UPDATE outputs SET not_exclusively_spendable = 1 WHERE id = :id",
+            named_params! { ":id": send.input_id },
+        )
+        .expect("flag");
+        // A live send keeps it
+        assert!(db::invalidate_revived_flagged_outputs(&conn).expect("guard").is_empty());
+        drop(conn);
+
+        abandon_send(
+            &mut send.pool.get().expect("conn"),
+            send.account_id,
+            send.tx_id,
+            false,
+            false,
+            Some(&crate::webhooks::WebhookTriggerConfig {
+                url: "http://localhost/hook".to_string(),
+                send_only_event_types: None,
+            }),
+        )
+        .expect("abandon");
+
+        assert_eq!(input_row(&send), ("INVALID".to_string(), None));
+        let conn = send.pool.get().expect("conn");
+        let queued: Vec<String> = conn
+            .prepare("SELECT event_type FROM webhook_queue ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(queued, vec!["OutputRolledBack", "TransactionRejected"]);
     }
 
     #[test]

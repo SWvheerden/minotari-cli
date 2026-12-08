@@ -25,7 +25,7 @@ use crate::{
         scanner_state_manager::ScannerStateManager,
     },
     transactions::{MonitoringResult, MonitoringState, TransactionMonitor, monitor::NodeRequestError},
-    webhooks::WebhookTriggerConfig,
+    webhooks::{WebhookTriggerConfig, utils::trigger_webhook_with_balance},
 };
 use tari_transaction_components::key_manager::TransactionKeyManagerInterface;
 use tari_utilities::hex::Hex;
@@ -1786,8 +1786,15 @@ impl ScanCoordinator {
                     confirmed_spent = confirmed_spent.saturating_add(1);
                 },
                 VerifyAction::MarkUnspent { output_id } => {
-                    crate::db::update_output_status(&tx, *output_id, OutputStatus::Unspent)
+                    // An output the wallet cannot spend alone is invalidated rather than made spendable
+                    let events = crate::db::update_output_status(&tx, *output_id, OutputStatus::Unspent)
                         .map_err(ScanError::DbError)?;
+                    if let Some(config) = &self.webhook_config {
+                        for event in &events {
+                            trigger_webhook_with_balance(&tx, event.account_id, event.id, event, config)
+                                .map_err(ScanError::DbError)?;
+                        }
+                    }
                     marked_unspent = marked_unspent.saturating_add(1);
                 },
             }
