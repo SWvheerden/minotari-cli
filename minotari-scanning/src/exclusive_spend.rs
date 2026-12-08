@@ -88,6 +88,11 @@ pub fn exclusively_spendable(
     }
     let nop = matches!(script.as_slice(), [Opcode::Nop]);
     match provenance {
+        // A holder of the view key (a view-only wallet, an auditor) can build an output of any type; only the types the
+        // wallet receives funds in, and its own burns, are taken
+        SpendProvenance::OwnViewKey if !receives_funds_in(output_type) && output_type != OutputType::Burn => {
+            Err(NotExclusive::OutputType(output_type))
+        },
         // The wallet's own outputs include burns, which still have to be recognised as its own and keep a Nop script.
         // Nothing else it builds does.
         SpendProvenance::OwnViewKey if nop && output_type != OutputType::Burn => {
@@ -156,7 +161,17 @@ mod test {
         if has_covenant {
             return Err(NotExclusive::Covenant);
         }
+        let receives_funds = matches!(
+            output_type,
+            OutputType::Standard
+                | OutputType::Coinbase
+                | OutputType::ValidatorNodeRegistration
+                | OutputType::ValidatorNodeExit
+        );
         match provenance {
+            SpendProvenance::OwnViewKey if !receives_funds && output_type != OutputType::Burn => {
+                Err(NotExclusive::OutputType(output_type))
+            },
             SpendProvenance::OwnViewKey if nop && output_type != OutputType::Burn => {
                 Err(NotExclusive::ScriptNotBoundToWallet)
             },
@@ -165,16 +180,7 @@ mod test {
                 Err(NotExclusive::OutputType(output_type))
             },
             SpendProvenance::UserImport => Ok(()),
-            _ if !matches!(
-                output_type,
-                OutputType::Standard
-                    | OutputType::Coinbase
-                    | OutputType::ValidatorNodeRegistration
-                    | OutputType::ValidatorNodeExit
-            ) =>
-            {
-                Err(NotExclusive::OutputType(output_type))
-            },
+            _ if !receives_funds => Err(NotExclusive::OutputType(output_type)),
             _ if nop => Err(NotExclusive::ScriptNotBoundToWallet),
             _ => Ok(()),
         }
@@ -270,6 +276,22 @@ mod test {
                 exclusively_spendable(OutputType::Standard, &script, &empty, import),
                 Err(NotExclusive::ScriptNotBoundToWallet),
                 "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_view_key_holder_cannot_give_the_wallet_an_output_of_another_type() {
+        let push_pub_key = script!(PushPubKey(Box::default())).unwrap();
+        for output_type in [OutputType::SidechainCheckpoint, OutputType::SidechainProof] {
+            assert_eq!(
+                exclusively_spendable(
+                    output_type,
+                    &push_pub_key,
+                    &Covenant::default(),
+                    SpendProvenance::OwnViewKey
+                ),
+                Err(NotExclusive::OutputType(output_type))
             );
         }
     }

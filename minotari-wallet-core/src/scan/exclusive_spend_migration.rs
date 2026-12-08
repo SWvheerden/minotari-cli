@@ -281,7 +281,7 @@ mod tests {
             wallet_types::{SeedWordsWallet, WalletType},
         },
         test_helpers::{TestParams, create_wallet_output_with_data},
-        transaction_components::{OutputFeatures, OutputType},
+        transaction_components::{EncryptedData, OutputFeatures, OutputType},
     };
     use tempfile::tempdir;
 
@@ -692,5 +692,54 @@ mod tests {
         );
         assert_eq!(status_of(&conn, clawback), ("INVALID".to_string(), true));
         assert!(is_checked(&conn, account.id).unwrap());
+    }
+
+    #[test]
+    fn a_received_burn_without_a_credit_is_invalidated_without_a_debit() {
+        let (_temp, pool, account, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        let (payment, _) = insert_credited_output(
+            &conn,
+            account.id,
+            &key_manager,
+            OutputType::Standard,
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
+            1_000,
+            OutputStatus::Unspent,
+        );
+        let (burn, _) = insert_credited_output(
+            &conn,
+            account.id,
+            &key_manager,
+            OutputType::Burn,
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
+            5_000,
+            OutputStatus::Unspent,
+        );
+        // Received from someone else: its encrypted data does not open with the wallet's view key. A burn never
+        // credits the balance.
+        let json: String = conn
+            .query_row("SELECT wallet_output_json FROM outputs WHERE id = ?1", [burn], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        *json.get_mut("encrypted_data").unwrap() = serde_json::to_value(EncryptedData::default()).unwrap();
+        conn.execute(
+            "UPDATE outputs SET is_burn = 1, wallet_output_json = ?1 WHERE id = ?2",
+            rusqlite::params![json.to_string(), burn],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM balance_changes WHERE caused_by_output_id = ?1", [burn])
+            .unwrap();
+        assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(1_000));
+
+        assert_eq!(
+            invalidate_not_exclusively_spendable_outputs(&mut conn, account.id, &key_manager, None).unwrap(),
+            1
+        );
+        assert_eq!(status_of(&conn, burn), ("INVALID".to_string(), true));
+        assert_eq!(status_of(&conn, payment), ("UNSPENT".to_string(), false));
+        assert_eq!(get_balance(&conn, account.id).unwrap().total, MicroMinotari(1_000));
     }
 }
