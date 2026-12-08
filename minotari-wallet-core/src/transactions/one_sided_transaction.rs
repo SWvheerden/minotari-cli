@@ -42,7 +42,7 @@
 
 use crate::db::SqlitePool;
 use crate::transactions::fee_estimator::one_sided_output_sizes;
-use crate::transactions::fund_locker::validate_fee_per_gram;
+use crate::transactions::fund_locker::{payload_lifetime, validate_fee_per_gram};
 use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
 use crate::transactions::input_selector::map_change_required_error;
 use crate::{db::AccountRow, transactions::fund_locker::LockFundsResult};
@@ -411,7 +411,7 @@ impl OneSidedTransaction {
             &payment_recipients,
             main_payment_id,
             sender_address,
-            None,
+            payload_lifetime(&*self.db_pool.get()?, &locked_funds.reservation_id)?,
         )
         .map_err(map_change_required_error)?;
 

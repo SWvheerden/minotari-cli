@@ -147,8 +147,8 @@ pub use payref_history::{
 
 mod displayed_transactions;
 pub use displayed_transactions::{
-    find_pending_outbound_by_output_hash, get_displayed_transaction_by_id, get_displayed_transactions_by_account,
-    get_displayed_transactions_by_payref, get_displayed_transactions_by_status,
+    find_pending_outbound_by_output_hash, find_receiving_displayed_transaction_id, get_displayed_transaction_by_id,
+    get_displayed_transactions_by_account, get_displayed_transactions_by_payref, get_displayed_transactions_by_status,
     get_displayed_transactions_excluding_reorged, get_displayed_transactions_from_height,
     get_displayed_transactions_needing_confirmation_update, get_displayed_transactions_paginated,
     insert_displayed_transaction, mark_displayed_transaction_rejected, mark_displayed_transactions_reorganized,

@@ -325,6 +325,23 @@ pub fn find_pending_outbound_by_output_hash(
     Ok(found)
 }
 
+/// The id of the account's history entry that received output `output_hash` and spent nothing, if any. Its id is
+/// not always derived from the output: a wallet migrated from the console wallet keeps the console wallet's ids.
+pub fn find_receiving_displayed_transaction_id(
+    conn: &Connection,
+    account_id: Id,
+    output_hash: &FixedHash,
+) -> WalletDbResult<Option<TxId>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT transaction_json FROM displayed_transactions WHERE account_id = :account_id")?;
+    let rows = stmt.query(named_params! { ":account_id": account_id })?;
+    let found = from_rows::<TransactionJsonRow>(rows)
+        .filter_map(|res| res.ok())
+        .filter_map(|r| serde_json::from_str::<DisplayedTransaction>(&r.transaction_json).ok())
+        .find(|tx| tx.details.inputs.is_empty() && tx.details.outputs.iter().any(|output| &output.hash == output_hash));
+    Ok(found.map(|tx| tx.id))
+}
+
 /// Update an existing displayed transaction with blockchain info when it's mined.
 pub fn update_displayed_transaction_mined(conn: &Connection, tx: &DisplayedTransaction) -> WalletDbResult<bool> {
     let id = tx.id.to_string();

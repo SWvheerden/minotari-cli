@@ -224,6 +224,13 @@ impl Daemon {
         let (shutdown_tx, _) = broadcast::channel(1);
 
         let db_pool = db::init_db(self.database_file.clone())?;
+        {
+            // Before the API serves a balance, fee estimate or send
+            let mut conn = db_pool.get().map_err(|e| ScanError::DbError(e.into()))?;
+            for account in db::get_accounts(&conn, None)? {
+                crate::check_stored_outputs(&mut conn, &account, &self.password)?;
+            }
+        }
 
         let unlocker = TransactionUnlocker::new(db_pool.clone());
         let unlocker_task_handle = unlocker.run(shutdown_tx.subscribe());

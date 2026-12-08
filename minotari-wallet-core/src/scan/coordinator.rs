@@ -1873,7 +1873,7 @@ mod tests {
     use tari_common_types::seeds::cipher_seed::CipherSeed;
     use tari_common_types::transaction::TxId;
     use tari_common_types::types::FixedHash;
-    use tari_script::{push_pubkey_script, script};
+    use tari_script::push_pubkey_script;
     use tari_transaction_components::MicroMinotari;
     use tari_transaction_components::key_manager::KeyManager;
     use tari_transaction_components::key_manager::TransactionKeyManagerInterface;
@@ -3209,14 +3209,15 @@ mod tests {
         assert_eq!(tips, vec![forked_block_hash(1505)]);
     }
 
-    /// A wallet output, not keyed to any account in the test database.
+    /// A wallet output, not keyed to any account in the test database. Its script ends in a key, as every output
+    /// the wallet keeps as funds does.
     fn test_output(value: u64) -> tari_transaction_components::transaction_components::WalletOutput {
         let key_manager = KeyManager::new(WalletType::SeedWords(
             SeedWordsWallet::construct_new(CipherSeed::random()).unwrap(),
         ))
         .unwrap();
         create_wallet_output_with_data(
-            script!(Nop).unwrap(),
+            push_pubkey_script(&key_manager.get_spend_key().pub_key),
             OutputFeatures::default(),
             &TestParams::new(&key_manager),
             MicroMinotari(value),

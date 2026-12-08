@@ -47,6 +47,18 @@ fn is_wallet_bound_script(script: &TariScript) -> bool {
     )
 }
 
+/// The types a received output may have. Validator node deposits are paid one-sided to the wallet's own address, so
+/// they are opened with the Diffie-Hellman key too.
+fn receives_funds_in(output_type: OutputType) -> bool {
+    matches!(
+        output_type,
+        OutputType::Standard
+            | OutputType::Coinbase
+            | OutputType::ValidatorNodeRegistration
+            | OutputType::ValidatorNodeExit
+    )
+}
+
 /// `Ok` if an output with this type, script and covenant, opened with `provenance`, can be spent by this wallet alone.
 /// A received output whose sender knows its mask (a `Nop` script), whose type can never be spent, or whose covenant
 /// restricts it, would otherwise be credited as funds the sender can take back or that cannot be spent.
@@ -62,15 +74,13 @@ pub fn exclusively_spendable(
     }
     let nop = matches!(script.as_slice(), [Opcode::Nop]);
     match provenance {
-        // The wallet's own outputs include burns and registrations, which still have to be recognised as its own. Of
-        // those, only a burn keeps a Nop script.
+        // The wallet's own outputs include burns, which still have to be recognised as its own and keep a Nop script.
+        // Nothing else it builds does.
         SpendProvenance::OwnViewKey if nop && output_type != OutputType::Burn => {
             Err(NotExclusive::ScriptNotBoundToWallet)
         },
         SpendProvenance::OwnViewKey => Ok(()),
-        SpendProvenance::DiffieHellman if !matches!(output_type, OutputType::Standard | OutputType::Coinbase) => {
-            Err(NotExclusive::OutputType(output_type))
-        },
+        SpendProvenance::DiffieHellman if !receives_funds_in(output_type) => Err(NotExclusive::OutputType(output_type)),
         SpendProvenance::DiffieHellman if !is_wallet_bound_script(script) => Err(NotExclusive::ScriptNotBoundToWallet),
         SpendProvenance::DiffieHellman => Ok(()),
     }
@@ -130,7 +140,14 @@ mod test {
                 Err(NotExclusive::ScriptNotBoundToWallet)
             },
             SpendProvenance::OwnViewKey => Ok(()),
-            _ if !matches!(output_type, OutputType::Standard | OutputType::Coinbase) => {
+            _ if !matches!(
+                output_type,
+                OutputType::Standard
+                    | OutputType::Coinbase
+                    | OutputType::ValidatorNodeRegistration
+                    | OutputType::ValidatorNodeExit
+            ) =>
+            {
                 Err(NotExclusive::OutputType(output_type))
             },
             _ if nop => Err(NotExclusive::ScriptNotBoundToWallet),

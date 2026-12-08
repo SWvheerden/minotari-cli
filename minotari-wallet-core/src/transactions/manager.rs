@@ -115,7 +115,7 @@ use crate::{
             TransactionInput, TransactionSource,
         },
         fee_estimator::{estimated_output_size_for_recipients, one_sided_output_sizes},
-        fund_locker::{check_replay_allowed, lock_expiry_at, validate_fee_per_gram},
+        fund_locker::{check_replay_allowed, lock_expiry_at, payload_lifetime, validate_fee_per_gram},
         idempotency::{
             IdempotencyBinding, IdempotencyConflict, IdempotencyOperation, RequestFingerprint, loggable_error,
         },
@@ -895,7 +895,7 @@ impl TransactionSender {
                 &payment_recipients,
                 main_payment_id,
                 sender_address,
-                None,
+                payload_lifetime(&connection, processed_transaction.id())?,
             )
             .map_err(map_change_required_error)?;
 

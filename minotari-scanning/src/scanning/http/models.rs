@@ -68,6 +68,7 @@ pub struct HttpBlockBody {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncompleteScannedOutput {
     pub output_hash: FixedHash,
+    pub commitment: CompressedCommitment,
     pub value: MicroMinotari,
     pub commitment_mask_key_id: TariKeyId,
     pub sender_offset_public_key: CompressedPublicKey,
@@ -90,6 +91,7 @@ impl IncompleteScannedOutput {
             .map_err(|e| WalletError::DataError(e.to_string()))?;
         Ok(Self {
             output_hash,
+            commitment: scanning_info.commitment.clone(),
             value,
             commitment_mask_key_id,
             sender_offset_public_key: scanning_info.sender_offset_public_key.clone(),
@@ -105,6 +107,10 @@ impl IncompleteScannedOutput {
         output: TransactionOutput,
         key_manager: &KM,
     ) -> Result<Option<WalletOutput>, WalletError> {
+        // The value and mask were decrypted from the summary; only the output it describes may carry them
+        if output.hash() != self.output_hash || output.commitment != self.commitment {
+            return Ok(None);
+        }
         if exclusively_spendable(
             output.features.output_type,
             &output.script,
@@ -157,7 +163,7 @@ impl TryFrom<MinimalUtxoSyncInfo> for ScanningOutputStruct {
 
 #[cfg(test)]
 mod test {
-    use tari_script::script;
+    use tari_script::{TariScript, script};
     use tari_transaction_components::{
         key_manager::KeyManager,
         transaction_components::{OutputFeatures, OutputType},
@@ -165,64 +171,74 @@ mod test {
 
     use super::*;
 
-    fn scanned(provenance: SpendProvenance, key_manager: &KeyManager) -> IncompleteScannedOutput {
+    /// What the scan of the block summary found for `output`.
+    fn scanned(
+        output: &TransactionOutput,
+        provenance: SpendProvenance,
+        key_manager: &KeyManager,
+    ) -> IncompleteScannedOutput {
         IncompleteScannedOutput {
-            output_hash: FixedHash::zero(),
+            output_hash: output.hash(),
+            commitment: output.commitment.clone(),
             value: MicroMinotari(100),
             commitment_mask_key_id: key_manager.get_random_key(None, None).unwrap().key_id,
-            sender_offset_public_key: CompressedPublicKey::default(),
-            encrypted_data: EncryptedData::default(),
+            sender_offset_public_key: output.sender_offset_public_key.clone(),
+            encrypted_data: output.encrypted_data.clone(),
             memo: MemoField::new_empty(),
             key_manager_index: 0,
             provenance,
         }
     }
 
+    fn found(output: TransactionOutput, provenance: SpendProvenance, key_manager: &KeyManager) -> Option<WalletOutput> {
+        scanned(&output, provenance, key_manager)
+            .to_wallet_output(output, key_manager)
+            .unwrap()
+    }
+
+    fn with(output_type: OutputType, script: TariScript) -> TransactionOutput {
+        TransactionOutput {
+            features: OutputFeatures {
+                output_type,
+                ..Default::default()
+            },
+            script,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn an_output_the_wallet_cannot_spend_alone_is_not_a_wallet_output() {
         let key_manager = KeyManager::new_random().unwrap();
-        let nop = |features| TransactionOutput {
-            features,
-            script: script!(Nop).unwrap(),
-            ..Default::default()
-        };
+        let dh = SpendProvenance::DiffieHellman;
+        let nop = script!(Nop).unwrap();
+        let to_spend_key = script!(PushPubKey(Box::new(key_manager.get_spend_key().pub_key))).unwrap();
 
         // A sender who paid with a Nop script knows the mask and can take it back
-        let clawback = nop(OutputFeatures::default());
-        assert!(
-            scanned(SpendProvenance::DiffieHellman, &key_manager)
-                .to_wallet_output(clawback, &key_manager)
-                .unwrap()
-                .is_none()
-        );
-        let to_spend_key = script!(PushPubKey(Box::new(key_manager.get_spend_key().pub_key))).unwrap();
-        let received_burn = TransactionOutput {
-            script: to_spend_key.clone(),
-            ..nop(OutputFeatures::create_burn_output())
-        };
-        assert!(
-            scanned(SpendProvenance::DiffieHellman, &key_manager)
-                .to_wallet_output(received_burn, &key_manager)
-                .unwrap()
-                .is_none()
-        );
-        let payment = TransactionOutput {
-            script: to_spend_key,
-            ..Default::default()
-        };
-        assert!(
-            scanned(SpendProvenance::DiffieHellman, &key_manager)
-                .to_wallet_output(payment, &key_manager)
-                .unwrap()
-                .is_some()
-        );
+        assert!(found(with(OutputType::Standard, nop.clone()), dh, &key_manager).is_none());
+        assert!(found(with(OutputType::Burn, to_spend_key.clone()), dh, &key_manager).is_none());
+        assert!(found(with(OutputType::Standard, to_spend_key.clone()), dh, &key_manager).is_some());
+        // A validator node deposit is paid one-sided to the wallet's own address
+        for deposit in [OutputType::ValidatorNodeRegistration, OutputType::ValidatorNodeExit] {
+            assert!(found(with(deposit, to_spend_key.clone()), dh, &key_manager).is_some());
+        }
 
         // The wallet's own burn is still recognised
-        let own_burn = nop(OutputFeatures::create_burn_output());
-        let wallet_output = scanned(SpendProvenance::OwnViewKey, &key_manager)
-            .to_wallet_output(own_burn, &key_manager)
-            .unwrap()
-            .unwrap();
-        assert_eq!(wallet_output.features().output_type, OutputType::Burn);
+        let own_burn = found(with(OutputType::Burn, nop), SpendProvenance::OwnViewKey, &key_manager).unwrap();
+        assert_eq!(own_burn.features().output_type, OutputType::Burn);
+    }
+
+    #[test]
+    fn the_decrypted_value_is_only_given_to_the_output_it_was_decrypted_from() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let clawback = with(OutputType::Standard, script!(Nop).unwrap());
+        // A decoy in the same block copies the clawback's encrypted data under a script that passes the check
+        let decoy = TransactionOutput {
+            script: script!(PushPubKey(Box::new(key_manager.get_spend_key().pub_key))).unwrap(),
+            ..clawback.clone()
+        };
+        let scanned = scanned(&clawback, SpendProvenance::DiffieHellman, &key_manager);
+        assert!(scanned.to_wallet_output(decoy, &key_manager).unwrap().is_none());
+        assert!(scanned.to_wallet_output(clawback, &key_manager).unwrap().is_none());
     }
 }

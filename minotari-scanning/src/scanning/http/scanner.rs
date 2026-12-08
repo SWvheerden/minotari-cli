@@ -851,7 +851,7 @@ where
                                 if let Some(index) = block_response
                                     .outputs
                                     .iter()
-                                    .position(|o| *o.encrypted_data() == output.encrypted_data)
+                                    .position(|o| o.hash() == output.output_hash)
                                 {
                                     let tx_output = block_response.outputs.get(index).expect("should exist").clone();
                                     let output_hash = output.output_hash;

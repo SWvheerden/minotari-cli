@@ -28,16 +28,17 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use log::{error, info, warn};
-use rusqlite::Connection;
-use std::sync::Mutex;
+use rusqlite::{Connection, OptionalExtension, named_params};
+use std::{sync::Mutex, time::Duration};
 use tari_common::configuration::Network;
+use tari_transaction_components::offline_signing::MAX_PAYLOAD_LIFETIME;
 use tari_transaction_components::tari_amount::MicroMinotari;
 use tari_transaction_components::transaction_components::WalletOutput;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    db::{self, PendingTransactionRecord},
+    db::{self, PendingTransactionRecord, WalletDbResult},
     log::mask_amount,
     models::PendingTransactionStatus,
     transactions::{
@@ -203,6 +204,27 @@ pub fn validate_fee_per_gram(fee_per_gram: MicroMinotari) -> Result<(), FeePerGr
         });
     }
     Ok(())
+}
+
+/// How long an offline-signing payload for the inputs locked by `reservation_id` stays valid: until the lock
+/// expires, so the signer refuses it once the inputs may be taken by another send, and does not refuse it while they
+/// are still locked for it. Capped at the longest lifetime a signer accepts, so a lock longer than that must be signed
+/// within it. `None` (the signer's default) if the reservation is not found.
+pub fn payload_lifetime(conn: &Connection, reservation_id: &str) -> WalletDbResult<Option<Duration>> {
+    let expires_at: Option<DateTime<Utc>> = conn
+        .query_row(
+            "SELECT expires_at FROM pending_transactions WHERE id = :id",
+            named_params! { ":id": reservation_id },
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(expires_at.map(|expires_at| {
+        expires_at
+            .signed_duration_since(Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            .min(MAX_PAYLOAD_LIFETIME)
+    }))
 }
 
 /// Computes when a UTXO lock taken at `now` should expire.
@@ -874,6 +896,37 @@ mod tests {
             3600,
             100,
         )
+    }
+
+    /// The signer's payload must not expire while its inputs are still locked
+    /// for it, nor outlive the lock by more than the longest lifetime a signer accepts.
+    #[test]
+    fn a_payload_lives_as_long_as_its_lock_up_to_the_signer_limit() {
+        let (pool, account_id, _temp) = setup_test_env(3, 500_000);
+        let conn = pool.get().expect("conn");
+        let locked = lock_with(&pool, account_id, test_binding(None, 1)).expect("lock");
+        let lifetime = payload_lifetime(&conn, &locked.reservation_id).unwrap().unwrap();
+        assert!(lifetime <= Duration::from_secs(3600) && lifetime > Duration::from_secs(3500));
+
+        let thirty_days = 30 * 24 * 3600;
+        let long = FundLocker::new()
+            .lock(
+                &mut pool.get().expect("conn"),
+                account_id,
+                MicroMinotari(100_000),
+                1,
+                MicroMinotari(1),
+                Some(1000),
+                test_binding(None, 2),
+                thirty_days,
+                100,
+            )
+            .expect("lock");
+        assert_eq!(
+            payload_lifetime(&conn, &long.reservation_id).unwrap(),
+            Some(MAX_PAYLOAD_LIFETIME)
+        );
+        assert_eq!(payload_lifetime(&conn, "no such reservation").unwrap(), None);
     }
 
     /// Only the call that took a reservation is told its id, and releasing it

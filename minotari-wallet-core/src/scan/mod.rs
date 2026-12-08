@@ -176,6 +176,7 @@ pub use config::DEFAULT_FAST_SYNC_SAFETY_BUFFER;
 pub use config::ScanMode;
 pub use config::ScanRetryConfig;
 pub use config::ScanTimeoutConfig;
+pub use exclusive_spend_migration::check_stored_outputs;
 pub use types::ScanError;
 
 pub use block_processor::MemoInfo;
