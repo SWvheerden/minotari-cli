@@ -3399,7 +3399,7 @@ checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
 
 [[package]]
 name = "integration-tests"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4044,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "minotari"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "argon2 0.6.0",
@@ -4091,7 +4091,7 @@ dependencies = [
 
 [[package]]
 name = "minotari-scanning"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4125,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "minotari-wallet-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "argon2 0.6.0",

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 authors = ["The Tari Development Community"]
 license = "BSD-3-Clause"
@@ -25,7 +25,7 @@ tari_sidechain = { version = "9.0" }
 tari_transaction_components = { version = "6.3.0" }
 minotari_app_grpc = { version = "6.3.0", default-features = false }
 tari_node_components = { version = "6.3.0" }
-minotari-scanning = { path = "minotari-scanning", version = "0.6.0", default-features = false }
+minotari-scanning = { path = "minotari-scanning", version = "0.6.1", default-features = false }
 
 [profile.release]
 # By default, Rust will wrap an integer in release mode instead of throwing the overflow error

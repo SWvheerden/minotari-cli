@@ -10,7 +10,7 @@
       "name": "BSD-3-Clause",
       "identifier": "BSD-3-Clause"
     },
-    "version": "0.6.0"
+    "version": "0.6.1"
   },
   "paths": {
     "/accounts/{name}/address": {
