@@ -31,7 +31,3 @@ minotari-scanning = { path = "minotari-scanning", version = "0.6.0", default-fea
 # By default, Rust will wrap an integer in release mode instead of throwing the overflow error
 # seen in debug mode. Panicking at this time is better than silently using the wrong value.
 overflow-checks = true
-
-[patch.crates-io]
-# shortcut: unreleased cljoly/rusqlite_migration#376 (rusqlite 0.43), switch to the crates.io release once published.
-rusqlite_migration = { git = "https://github.com/xuxiaocheng0201/rusqlite_migration", rev = "db851f4f6bf1152bbf46b0ae5ee1745916b52cc9" }
