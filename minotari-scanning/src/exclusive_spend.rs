@@ -15,6 +15,8 @@ pub enum SpendProvenance {
     OwnViewKey,
     /// Opened with the Diffie-Hellman key of the sender offset key, as for a payment received from someone else.
     DiffieHellman,
+    /// Supplied by the user together with its keys, so a Nop script is the user's own choice.
+    UserImport,
 }
 
 impl From<RecoveryProvenance> for SpendProvenance {
@@ -45,6 +47,18 @@ fn is_wallet_bound_script(script: &TariScript) -> bool {
         script.as_slice(),
         [Opcode::PushPubKey(_)] | [Opcode::PushPubKey(_), Opcode::Drop, Opcode::PushPubKey(_)]
     )
+}
+
+/// `true` if the script checks signatures from several signers anywhere.
+fn has_multi_signer_opcode(script: &TariScript) -> bool {
+    script.as_slice().iter().any(|op| {
+        matches!(
+            op,
+            Opcode::CheckMultiSig(..)
+                | Opcode::CheckMultiSigVerify(..)
+                | Opcode::CheckMultiSigVerifyAggregatePubKey(..)
+        )
+    })
 }
 
 /// The types a received output may have. Validator node deposits are paid one-sided to the wallet's own address, so
@@ -83,6 +97,13 @@ pub fn exclusively_spendable(
         SpendProvenance::DiffieHellman if !receives_funds_in(output_type) => Err(NotExclusive::OutputType(output_type)),
         SpendProvenance::DiffieHellman if !is_wallet_bound_script(script) => Err(NotExclusive::ScriptNotBoundToWallet),
         SpendProvenance::DiffieHellman => Ok(()),
+        SpendProvenance::UserImport if !matches!(output_type, OutputType::Standard | OutputType::Coinbase) => {
+            Err(NotExclusive::OutputType(output_type))
+        },
+        // A script that checks several signers' signatures needs other signers, so an imported one cannot be spent
+        // alone
+        SpendProvenance::UserImport if has_multi_signer_opcode(script) => Err(NotExclusive::ScriptNotBoundToWallet),
+        SpendProvenance::UserImport => Ok(()),
     }
 }
 
@@ -140,6 +161,10 @@ mod test {
                 Err(NotExclusive::ScriptNotBoundToWallet)
             },
             SpendProvenance::OwnViewKey => Ok(()),
+            SpendProvenance::UserImport if !matches!(output_type, OutputType::Standard | OutputType::Coinbase) => {
+                Err(NotExclusive::OutputType(output_type))
+            },
+            SpendProvenance::UserImport => Ok(()),
             _ if !matches!(
                 output_type,
                 OutputType::Standard
@@ -161,7 +186,11 @@ mod test {
         let push_pub_key = script!(PushPubKey(Box::default())).unwrap();
         let empty = Covenant::default();
         let locking = covenant!(identity()).unwrap();
-        for provenance in [SpendProvenance::OwnViewKey, SpendProvenance::DiffieHellman] {
+        for provenance in [
+            SpendProvenance::OwnViewKey,
+            SpendProvenance::DiffieHellman,
+            SpendProvenance::UserImport,
+        ] {
             for output_type in ALL_TYPES {
                 for (script, is_nop) in [(&nop, true), (&push_pub_key, false)] {
                     for (covenant, has_covenant) in [(&empty, false), (&locking, true)] {
@@ -212,5 +241,36 @@ mod test {
             SpendProvenance::from(RecoveryProvenance::DiffieHellman),
             SpendProvenance::DiffieHellman
         );
+    }
+
+    #[test]
+    fn a_user_import_may_keep_a_nop_script_but_not_need_other_signers() {
+        let empty = Covenant::default();
+        let import = SpendProvenance::UserImport;
+        assert!(exclusively_spendable(OutputType::Standard, &script!(Nop).unwrap(), &empty, import).is_ok());
+        let signers = || vec![Default::default()];
+        for script in [
+            TariScript::new(vec![Opcode::CheckMultiSig(1, 1, signers(), Box::new([0u8; 32]))]).unwrap(),
+            TariScript::new(vec![
+                Opcode::PushPubKey(Box::default()),
+                Opcode::Drop,
+                Opcode::CheckMultiSigVerify(1, 1, signers(), Box::new([0u8; 32])),
+                Opcode::PushPubKey(Box::default()),
+            ])
+            .unwrap(),
+            TariScript::new(vec![Opcode::CheckMultiSigVerifyAggregatePubKey(
+                1,
+                1,
+                signers(),
+                Box::new([0u8; 32]),
+            )])
+            .unwrap(),
+        ] {
+            assert_eq!(
+                exclusively_spendable(OutputType::Standard, &script, &empty, import),
+                Err(NotExclusive::ScriptNotBoundToWallet),
+                "{script}"
+            );
+        }
     }
 }

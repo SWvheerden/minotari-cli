@@ -327,18 +327,18 @@ pub fn find_pending_outbound_by_output_hash(
     Ok(found)
 }
 
-/// For each output received by one of the account's history entries that spent nothing, that entry's id. An entry's
-/// id is not always derived from its output: a wallet migrated from the console wallet keeps the console wallet's ids.
-pub fn receiving_displayed_transaction_ids(
+/// The account's history entries that spent nothing, with the hashes of the outputs each received. An entry's id is
+/// not always derived from its output: a wallet migrated from the console wallet keeps the console wallet's ids.
+pub fn receiving_displayed_transactions(
     conn: &Connection,
     account_id: Id,
-) -> WalletDbResult<HashMap<FixedHash, TxId>> {
+) -> WalletDbResult<HashMap<TxId, Vec<FixedHash>>> {
     let mut stmt =
         conn.prepare_cached("SELECT transaction_json FROM displayed_transactions WHERE account_id = :account_id")?;
     let rows = stmt.query_map(named_params! { ":account_id": account_id }, |row| {
         row.get::<_, String>(0)
     })?;
-    let mut ids = HashMap::new();
+    let mut entries = HashMap::new();
     for json in rows {
         let tx = match serde_json::from_str::<DisplayedTransaction>(&json?) {
             Ok(tx) => tx,
@@ -348,10 +348,10 @@ pub fn receiving_displayed_transaction_ids(
             },
         };
         if tx.details.inputs.is_empty() {
-            ids.extend(tx.details.outputs.iter().map(|output| (output.hash, tx.id)));
+            entries.insert(tx.id, tx.details.outputs.iter().map(|output| output.hash).collect());
         }
     }
-    Ok(ids)
+    Ok(entries)
 }
 
 /// Update an existing displayed transaction with blockchain info when it's mined.

@@ -99,6 +99,8 @@ pub struct ConsoleOutputRow {
     /// into the source row (older imports, scanned-from-genesis under an
     /// earlier schema, etc.).
     pub rangeproof: Option<Vec<u8>>,
+    /// The console wallet's `OutputSource`.
+    pub source: i32,
 }
 
 /// One row from the source `completed_transactions` table.
@@ -271,7 +273,7 @@ impl ConsoleWalletReader {
                     metadata_signature_u_a, metadata_signature_u_x, metadata_signature_u_y, \
                     mined_height, mined_in_block, received_in_tx_id, spent_in_tx_id, \
                     features_json, covenant, mined_timestamp, encrypted_data, minimum_value_promise, \
-                    payment_id, rangeproof \
+                    payment_id, rangeproof, source \
              FROM outputs \
              ORDER BY id ASC",
         )?;
@@ -307,6 +309,7 @@ impl ConsoleWalletReader {
                     minimum_value_promise: row.get(25)?,
                     payment_id: row.get(26)?,
                     rangeproof: row.get(27)?,
+                    source: row.get(28)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

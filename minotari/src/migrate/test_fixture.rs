@@ -119,6 +119,7 @@ pub fn insert_test_output(
     output: &WalletOutput,
     status: i32,
     received_in_tx_id: u64,
+    source: i32,
 ) -> Result<(), anyhow::Error> {
     let conn = Connection::open(db_path)?;
     let signature = output.metadata_signature();
@@ -128,9 +129,9 @@ pub fn insert_test_output(
             script_private_key, sender_offset_public_key, metadata_signature_ephemeral_commitment,
             metadata_signature_ephemeral_pubkey, metadata_signature_u_a, metadata_signature_u_x,
             metadata_signature_u_y, mined_height, mined_in_block, received_in_tx_id, features_json, covenant,
-            mined_timestamp, encrypted_data, minimum_value_promise, payment_id
+            mined_timestamp, encrypted_data, minimum_value_promise, payment_id, source
         ) VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 100, ?15, ?16, ?17, ?18, ?19,
-            ?20, 0, ?21)",
+            ?20, 0, ?21, ?22)",
         params![
             output.commitment().as_bytes(),
             output.commitment_mask_key_id().to_string(),
@@ -153,6 +154,7 @@ pub fn insert_test_output(
             chrono::Utc::now().naive_utc(),
             output.encrypted_data().to_byte_vec(),
             output.payment_id().to_bytes(),
+            source,
         ],
     )?;
     Ok(())

@@ -326,7 +326,7 @@ fn migration_rejects_duplicate_account_name() {
 
 #[test]
 fn migration_skips_unspent_outputs_the_wallet_cannot_spend_alone() {
-    use tari_script::{TariScript, push_pubkey_script, script};
+    use tari_script::{Opcode, TariScript, push_pubkey_script, script};
     use tari_transaction_components::{
         MicroMinotari,
         key_manager::{
@@ -355,18 +355,35 @@ fn migration_skips_unspent_outputs_the_wallet_cannot_spend_alone() {
         .unwrap()
     };
     const UNSPENT: i32 = 0;
+    const SCANNED: i32 = 0;
+    const IMPORTED: i32 = 14;
     const INCOMING: i32 = 0;
     const MINED_CONFIRMED: i32 = 6;
 
     let payment = output(push_pubkey_script(&key_manager.get_spend_key().pub_key), 1_000);
-    insert_test_output(&fixture.db_path, &payment, UNSPENT, 1).expect("seed payment");
+    insert_test_output(&fixture.db_path, &payment, UNSPENT, 1, SCANNED).expect("seed payment");
     insert_test_completed_transaction(&fixture.db_path, 1, 1_000, 0, INCOMING, MINED_CONFIRMED, Some(100))
         .expect("seed payment tx");
     // The sender of a Nop output knows its mask and can spend it back
     let clawback = output(script!(Nop).unwrap(), 50_000);
-    insert_test_output(&fixture.db_path, &clawback, UNSPENT, 2).expect("seed clawback");
+    insert_test_output(&fixture.db_path, &clawback, UNSPENT, 2, SCANNED).expect("seed clawback");
     insert_test_completed_transaction(&fixture.db_path, 2, 50_000, 0, INCOMING, MINED_CONFIRMED, Some(100))
         .expect("seed clawback tx");
+    // The user imported an output with its keys, so its Nop script is the user's own choice
+    let imported = output(script!(Nop).unwrap(), 4_000);
+    insert_test_output(&fixture.db_path, &imported, UNSPENT, 3, IMPORTED).expect("seed import");
+    // An imported output that needs other signers cannot be spent alone
+    let multisig = output(
+        TariScript::new(vec![Opcode::CheckMultiSig(
+            1,
+            1,
+            vec![Default::default()],
+            Box::new([0u8; 32]),
+        )])
+        .unwrap(),
+        8_000,
+    );
+    insert_test_output(&fixture.db_path, &multisig, UNSPENT, 4, IMPORTED).expect("seed multisig import");
 
     let dest_db = temp.path().join("destination_wallet.sqlite3");
     let report = run_migration(MigrationOptions {
@@ -379,10 +396,27 @@ fn migration_skips_unspent_outputs_the_wallet_cannot_spend_alone() {
     })
     .expect("migration succeeds");
 
-    assert_eq!(report.outputs_migrated, 1);
-    assert_eq!(report.outputs_skipped, 1);
-    assert_eq!(report.balance_credit, MicroMinotari(1_000));
+    assert_eq!(report.outputs_migrated, 2);
+    assert_eq!(report.outputs_skipped, 2);
+    assert_eq!(report.balance_credit, MicroMinotari(5_000));
     let conn = Connection::open(&dest_db).expect("open destination");
+
+    // The one-time check of stored outputs does not undo the import exception
+    let pool = crate::db::init_db(dest_db.clone()).unwrap();
+    let mut pooled = pool.get().unwrap();
+    let account = crate::db::get_account_by_name(&pooled, "imported").unwrap().unwrap();
+    assert_eq!(
+        crate::check_stored_outputs(&mut pooled, &account, DEST_PASSPHRASE).unwrap(),
+        0
+    );
+    let imported_status: String = conn
+        .query_row(
+            "SELECT status FROM outputs WHERE output_hash = ?1 AND deleted_at IS NULL",
+            [imported.output_hash().to_vec()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(imported_status, "UNSPENT");
     let displayed: Vec<String> = conn
         .prepare("SELECT id FROM displayed_transactions")
         .unwrap()

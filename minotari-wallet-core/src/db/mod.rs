@@ -153,7 +153,7 @@ pub use displayed_transactions::{
     get_displayed_transactions_excluding_reorged, get_displayed_transactions_from_height,
     get_displayed_transactions_needing_confirmation_update, get_displayed_transactions_paginated,
     insert_displayed_transaction, mark_displayed_transaction_rejected, mark_displayed_transactions_reorganized,
-    mark_displayed_transactions_reorganized_and_return, receiving_displayed_transaction_ids,
+    mark_displayed_transactions_reorganized_and_return, receiving_displayed_transactions,
     reset_displayed_transaction_to_pending, update_displayed_transaction_confirmations,
     update_displayed_transaction_mined, update_displayed_transaction_status,
 };

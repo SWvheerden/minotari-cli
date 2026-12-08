@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use log::{info, trace, warn};
-use minotari_scanning::exclusive_spend::stored_output_exclusively_spendable;
+use minotari_scanning::exclusive_spend::{SpendProvenance, exclusively_spendable, stored_output_exclusively_spendable};
 use rusqlite::{Connection, named_params};
 use tari_common_types::{seeds::cipher_seed::CipherSeed, tari_address::TariAddress, types::PrivateKey};
 use tari_transaction_components::MicroMinotari;
@@ -248,6 +248,13 @@ fn migrate_in_transaction(
             |r| r.get(0),
         )
         .context("Failed to look up newly-created account id")?;
+    // The outputs are checked below as they are taken on, so the one-time check of stored outputs must not run again
+    // and undo the exception for imported ones
+    tx.execute(
+        "UPDATE accounts SET exclusive_spend_checked = 1 WHERE id = ?1",
+        [account_id],
+    )
+    .context("Failed to mark the migrated account's outputs as checked")?;
 
     // 4b. Derive the view key once for output tx_id derivation. Using the
     //     scan path's `db::derive_output_tx_id` means a freshly-scanned wallet
@@ -276,14 +283,25 @@ fn migrate_in_transaction(
 
         // The console wallet credited every output it could decrypt. One it has not spent is only taken on if this
         // wallet can spend it alone.
+        // An output the user imported with its keys may keep a Nop script
         if !converted.legacy_status.is_spent()
-            && let Err(reason) =
-                stored_output_exclusively_spendable(&key_manager, &converted.wallet_output).map_err(|e| {
-                    anyhow!(
-                        "Failed to check whether output {} is spendable: {e}",
-                        converted.output_hash
-                    )
-                })?
+            && let Err(reason) = if converted.imported {
+                let output = &converted.wallet_output;
+                Ok(exclusively_spendable(
+                    output.features().output_type,
+                    output.script(),
+                    output.covenant(),
+                    SpendProvenance::UserImport,
+                ))
+            } else {
+                stored_output_exclusively_spendable(&key_manager, &converted.wallet_output)
+            }
+            .map_err(|e| {
+                anyhow!(
+                    "Failed to check whether output {} is spendable: {e}",
+                    converted.output_hash
+                )
+            })?
         {
             warn!(
                 target: "audit",
