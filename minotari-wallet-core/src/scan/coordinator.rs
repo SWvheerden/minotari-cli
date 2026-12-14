@@ -986,7 +986,8 @@ impl ScanCoordinator {
     /// and account is still monitored, so the scan still reports `Completed` or
     /// pauses normally and a Continuous scan keeps running. Should a node error
     /// still reach this point, it is logged and the next account is monitored.
-    /// A database failure is [`ScanError::Fatal`].
+    /// A database failure is [`ScanError::DbError`] (retried if the database was only busy); any other local failure
+    /// is [`ScanError::Fatal`].
     ///
     /// When `caught_up`, it first settles outputs a reorg left `SpentUnconfirmed`
     /// (see [`Self::resolve_spent_unconfirmed`]): only then has the rescan re-read

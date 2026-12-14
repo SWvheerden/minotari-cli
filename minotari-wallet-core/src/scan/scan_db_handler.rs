@@ -2,7 +2,10 @@ use crate::db::SqliteConnectionManager;
 use crate::{
     ScanError, WalletEvent,
     db::{SqlitePool, WalletDbError, is_other_block_scanned_at_height, prune_scanned_tip_blocks},
-    scan::{EventSender, block_processor::BlockProcessor},
+    scan::{
+        EventSender,
+        block_processor::{BlockProcessor, BlockProcessorError},
+    },
     webhooks::WebhookTriggerConfig,
 };
 use log::{debug, error};
@@ -137,16 +140,14 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
 
                 processor
                     .process_block(&tx, block, target_account_id)
-                    .map_err(|e| WalletDbError::Unexpected(e.to_string()))?;
+                    .map_err(processor_error)?;
             }
 
             // Match the wallet's sends in the last block of the batch. The node
             // sends blocks whole (see above), so that block is complete; still,
             // defensively, a mismatch there does not reject a send until the
             // scan has moved past the block.
-            processor
-                .match_sends(&tx, false)
-                .map_err(|e| WalletDbError::Unexpected(e.to_string()))?;
+            processor.match_sends(&tx, false).map_err(processor_error)?;
 
             // Blocks below the last one of this batch have been moved past, so
             // they are complete: decide the sends whose inputs were spent there
@@ -154,7 +155,7 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
             if let Some(last) = last_height {
                 processor
                     .settle_sends_in_passed_blocks(&tx, target_account_id, last)
-                    .map_err(|e| WalletDbError::Unexpected(e.to_string()))?;
+                    .map_err(processor_error)?;
             }
 
             processor.warn_unmatched_inputs();
@@ -197,6 +198,14 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
     }
 }
 
+/// Maps a block processor failure, keeping a database error as it is so that a briefly busy database is retried.
+fn processor_error(e: BlockProcessorError) -> ScanError {
+    match e {
+        BlockProcessorError::DbError(e) => ScanError::DbError(e),
+        e => ScanError::DbError(WalletDbError::Unexpected(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +243,21 @@ mod tests {
 
         let processor = BlockProcessor::with_event_sender(vec![(account.id, view_key)], NoopEventSender, false, 3);
         (ScanDbHandler::new(pool, processor), account.id, dir)
+    }
+
+    #[test]
+    fn a_database_error_in_block_processing_keeps_its_type() {
+        let busy = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None);
+        let err = processor_error(BlockProcessorError::DbError(busy.into()));
+        assert!(matches!(err, ScanError::DbError(WalletDbError::Rusqlite(_))), "{err:?}");
+        assert!(err.is_retryable());
+
+        let err = processor_error(BlockProcessorError::WalletEvent(anyhow::anyhow!("no event")));
+        assert!(
+            matches!(err, ScanError::DbError(WalletDbError::Unexpected(_))),
+            "{err:?}"
+        );
+        assert!(!err.is_retryable());
     }
 
     #[tokio::test]

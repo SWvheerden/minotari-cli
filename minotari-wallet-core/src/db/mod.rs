@@ -249,15 +249,16 @@ pub fn init_db(db_path: PathBuf) -> WalletDbResult<SqlitePool> {
 fn connect_and_migrate(path: &PathBuf) -> WalletDbResult<SqlitePool> {
     debug!(path:? = path; "Connecting to database");
     let manager = SqliteConnectionManager::file(path).with_init(|c| {
+        // busy_timeout: Prevents "database is locked" errors by waiting up to 5s for locks to clear. First, so the
+        // pragmas below wait for a lock too.
         // WAL mode: Allows concurrent reads and writes (crucial for connection pooling).
         // synchronous NORMAL: Optimized performance; safe from app crashes in WAL mode.
         // foreign_keys ON: Enforces table relationships (SQLite defaults to OFF).
-        // busy_timeout: Prevents "database is locked" errors by waiting up to 5s for locks to clear.
         c.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA foreign_keys = ON;",
         )?;
         Ok(())
     });
