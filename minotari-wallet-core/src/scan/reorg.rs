@@ -114,6 +114,10 @@ pub fn reset_pending_rescan(
     account_id: i64,
     webhook_config: Option<WebhookTriggerConfig>,
 ) -> Result<Option<ReorgInformation>, anyhow::Error> {
+    // Read first so that an account with nothing pending never waits for the write lock
+    if !db::is_account_rescan_pending(conn, account_id)? {
+        return Ok(None);
+    }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !db::is_account_rescan_pending(&tx, account_id)? {
         return Ok(None);
