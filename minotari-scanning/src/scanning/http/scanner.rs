@@ -10,7 +10,7 @@ use crate::{
     http::models::{HttpBlockHeader, HttpTipInfoResponse, IncompleteScannedOutput, ScanningOutputStruct},
     scanning::{
         BlockScanResult, InProgressScan, ScanConfig, TipInfo, check_key_managers, interface::BlockchainScanner,
-        validate_mined_timestamp,
+        validate_block_height, validate_mined_timestamp,
     },
 };
 use async_trait::async_trait;
@@ -645,7 +645,9 @@ where
 
         Ok(Some(BlockHeaderInfo {
             height: header_response.height,
-            hash: FixedHash::try_from(header_response.hash).map_err(|e| WalletError::ConversionError(e.to_string()))?,
+            hash: FixedHash::try_from(header_response.hash).map_err(|e| {
+                ScanningError::InvalidBlockData(format!("Header at height {height} has a malformed hash: {e}"))
+            })?,
             timestamp: EpochTime::from(header_response.timestamp),
         }))
     }
@@ -781,6 +783,10 @@ where
                                 return;
                             },
                         };
+                        if let Err(e) = validate_block_height(http_block.height, &header_hash) {
+                            errors.write().expect("write lock should not be poisoned").push(e);
+                            return;
+                        }
                         let mined_timestamp =
                             match validate_mined_timestamp(http_block.height, &header_hash, http_block.mined_timestamp)
                             {

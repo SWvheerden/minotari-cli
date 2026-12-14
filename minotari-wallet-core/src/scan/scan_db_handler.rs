@@ -105,12 +105,13 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
                     Some(last) => block.height == last || block.height == last.saturating_add(1),
                 };
                 if !permitted {
-                    return Err(ScanError::DbError(WalletDbError::Unexpected(format!(
+                    // Not `Intermittent`, which the scan loop takes for a chain change under the scan
+                    return Err(ScanError::InvalidNodeData(format!(
                         "Base node returned a non-contiguous block batch for account {}: expected height {}, got {}",
                         target_account_id,
                         last_height.map_or(next_block_to_scan, |h| h.saturating_add(1)),
                         block.height
-                    ))));
+                    )));
                 }
                 // Every result at a height is the block the wallet already has there,
                 // or, for a repeat within the batch, the block of the previous result.
@@ -249,8 +250,8 @@ mod tests {
             .await
             .expect_err("a height gap must abort the batch");
         assert!(
-            err.to_string().contains("non-contiguous"),
-            "the error should name the cause, got: {err}"
+            matches!(&err, ScanError::InvalidNodeData(msg) if msg.contains("non-contiguous")),
+            "the error should name the cause, got: {err:?}"
         );
     }
 
@@ -263,7 +264,10 @@ mod tests {
             .process_blocks(blocks, account_id, false, None, 100)
             .await
             .expect_err("a batch starting past the resume height must abort");
-        assert!(err.to_string().contains("non-contiguous"), "got: {err}");
+        assert!(
+            matches!(&err, ScanError::InvalidNodeData(msg) if msg.contains("non-contiguous")),
+            "got: {err:?}"
+        );
     }
 
     fn tip_count(handler: &ScanDbHandler<NoopEventSender>, account_id: i64) -> i64 {

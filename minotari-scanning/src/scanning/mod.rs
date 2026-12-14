@@ -193,6 +193,13 @@ pub(crate) fn validate_mined_timestamp(height: u64, block_hash: &FixedHash, time
         })
 }
 
+/// Rejects a node-reported block height the wallet cannot store: heights are kept as SQLite integers (`i64`).
+pub(crate) fn validate_block_height(height: u64, block_hash: &FixedHash) -> WalletResult<u64> {
+    i64::try_from(height).map(|_| height).map_err(|_| {
+        ScanningError::InvalidBlockData(format!("Block {block_hash} has out-of-range height {height}")).into()
+    })
+}
+
 /// Rejects an empty key manager list, and duplicate ids, which would make the id an output is tagged with ambiguous.
 pub(crate) fn check_key_managers<KM>(key_managers: &[(i64, KM)]) -> WalletResult<()> {
     if key_managers.is_empty() {
@@ -297,6 +304,19 @@ mod tests {
         assert!(!is_valid(i64::MAX as u64));
         assert!(!is_valid(i64::MAX as u64 + 1));
         assert!(!is_valid(u64::MAX));
+    }
+
+    #[test]
+    fn a_block_height_above_i64_max_is_invalid_block_data() {
+        let hash = FixedHash::from([7u8; 32]);
+        assert_eq!(validate_block_height(i64::MAX as u64, &hash).unwrap(), i64::MAX as u64);
+        for height in [i64::MAX as u64 + 1, u64::MAX] {
+            let err = validate_block_height(height, &hash).unwrap_err();
+            let WalletError::ScanningError(ScanningError::InvalidBlockData(msg)) = err else {
+                panic!("unexpected error: {err:?}");
+            };
+            assert!(msg.contains(&height.to_string()), "{msg}");
+        }
     }
 
     #[test]
