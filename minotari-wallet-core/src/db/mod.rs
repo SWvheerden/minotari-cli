@@ -231,6 +231,8 @@ pub fn init_db(db_path: PathBuf) -> WalletDbResult<SqlitePool> {
 
     match connect_and_migrate(&path) {
         Ok(pool) => Ok(pool),
+        // Kept as is, so a caller can retry once the database is free again
+        Err(e) if e.is_transient() => Err(e),
         Err(e) => {
             error!(
                 error:% = e,
@@ -313,6 +315,20 @@ mod tests {
         EncryptedData, MemoField, OutputFeatures, OutputType, TransactionOutputVersion, WalletOutput,
         covenants::Covenant,
     };
+
+    #[test]
+    fn a_database_too_busy_to_migrate_is_a_transient_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("busy.db");
+        // A new database still to be migrated, while another connection holds the write lock the migrations need
+        let lock = Connection::open(&path).expect("open");
+        lock.execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;")
+            .expect("lock");
+
+        let err = init_db(path).expect_err("the database is busy");
+        assert!(err.is_transient(), "{err:?}");
+        assert!(crate::ScanError::DbError(err).is_retryable());
+    }
 
     /// A wallet output as the scan stores it, serialized.
     fn wallet_output_json(value: u64, hash: FixedHash, features: OutputFeatures) -> String {

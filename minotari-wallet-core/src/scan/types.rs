@@ -1,4 +1,3 @@
-use rusqlite::ErrorCode;
 use thiserror::Error;
 
 use crate::{db::WalletDbError, scan::block_processor::BlockProcessorError};
@@ -47,15 +46,7 @@ impl ScanError {
         match self {
             ScanError::Intermittent(_) | ScanError::InvalidNodeData(_) | ScanError::Timeout(_) => true,
             ScanError::Fatal(_) => false,
-            // r2d2 only fails to hand out a connection by timing out
-            ScanError::DbError(WalletDbError::ConnectionError(_)) => true,
-            ScanError::DbError(WalletDbError::Rusqlite(e)) => {
-                matches!(
-                    e.sqlite_error_code(),
-                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                )
-            },
-            ScanError::DbError(_) => false,
+            ScanError::DbError(e) => e.is_transient(),
         }
     }
 }
