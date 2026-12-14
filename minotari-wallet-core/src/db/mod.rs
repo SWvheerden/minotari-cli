@@ -66,7 +66,7 @@ mod accounts;
 pub(crate) use accounts::WALLET_PARSES;
 pub use accounts::{
     AccountBalance, AccountRow, change_passphrase, create_account, get_account_by_name, get_accounts, get_balance,
-    is_exclusive_spend_checked,
+    is_account_rescan_pending, is_exclusive_spend_checked,
 };
 pub(crate) use accounts::{delete_account, update_account_name};
 
@@ -579,5 +579,67 @@ mod tests {
             .query_row("SELECT dh_memo_checked FROM accounts", [], |row| row.get(0))
             .unwrap();
         assert!(!checked);
+    }
+
+    /// A database at migration 41 holding `names`, less `deleted`, migrated to the latest.
+    fn accounts_migrated_from_41(names: &[&str], deleted: &[&str]) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("migrate.db")).unwrap();
+        MIGRATIONS.to_version(&mut conn, 41).unwrap();
+        for name in names {
+            conn.execute(
+                "INSERT INTO accounts (friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday) \
+                 VALUES (?1, CAST(?1 AS BLOB), x'00', x'00', x'00', 0)",
+                [name],
+            )
+            .unwrap();
+        }
+        for name in deleted {
+            conn.execute("DELETE FROM accounts WHERE friendly_name = ?1", [name])
+                .unwrap();
+        }
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        (dir, conn)
+    }
+
+    fn rescan_pending_by_name(conn: &Connection) -> Vec<(String, bool)> {
+        let mut stmt = conn
+            .prepare("SELECT friendly_name, mapping_rescan_pending FROM accounts ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn migration_42_marks_every_account_of_a_multi_account_wallet_for_a_rescan() {
+        use tari_common_types::seeds::cipher_seed::CipherSeed;
+        use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+
+        let (_dir, conn) = accounts_migrated_from_41(&["alpha", "beta"], &[]);
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+        create_account(&conn, "new", &wallet, "pass").unwrap();
+
+        assert_eq!(
+            rescan_pending_by_name(&conn),
+            vec![
+                ("alpha".to_string(), true),
+                ("beta".to_string(), true),
+                ("new".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_42_leaves_a_single_account_wallet_alone() {
+        let (_dir, conn) = accounts_migrated_from_41(&["default"], &[]);
+        assert_eq!(rescan_pending_by_name(&conn), vec![("default".to_string(), false)]);
+    }
+
+    #[test]
+    fn migration_42_marks_the_account_left_after_another_was_deleted() {
+        let (_dir, conn) = accounts_migrated_from_41(&["alpha", "beta"], &["beta"]);
+        assert_eq!(rescan_pending_by_name(&conn), vec![("alpha".to_string(), true)]);
     }
 }

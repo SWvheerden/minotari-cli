@@ -189,6 +189,14 @@ pub struct ExclusiveSpendCheckPending {
     pub account_id: i64,
 }
 
+/// The account's outputs may have been stored under the wrong account by an earlier scan, so none of them may be
+/// locked until the scan that rebuilds them has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("The outputs of account {account_id} are being rebuilt by a full rescan. Run a scan first.")]
+pub struct AccountRescanPending {
+    pub account_id: i64,
+}
+
 /// The lowest fee per gram the wallet sends with.
 ///
 /// A base node's mempool refuses a transaction whose total fee is below its
@@ -623,6 +631,9 @@ impl FundLocker {
         // Selection must not see an output stored before the exclusive-spend check ran
         if !db::is_exclusive_spend_checked(&transaction, account_id)? {
             return Err(ExclusiveSpendCheckPending { account_id }.into());
+        }
+        if db::is_account_rescan_pending(&transaction, account_id)? {
+            return Err(AccountRescanPending { account_id }.into());
         }
 
         let input_selector = InputSelector::new(account_id, confirmation_window);

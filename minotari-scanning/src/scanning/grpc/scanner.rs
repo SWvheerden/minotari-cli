@@ -15,7 +15,8 @@ use crate::{
     errors::{WalletError, WalletResult},
     exclusive_spend::{SpendProvenance, exclusively_spendable, memo_for_provenance},
     scanning::{
-        BlockScanResult, InProgressScan, ScanConfig, TipInfo, interface::BlockchainScanner, validate_mined_timestamp,
+        BlockScanResult, InProgressScan, ScanConfig, TipInfo, check_key_managers, interface::BlockchainScanner,
+        validate_mined_timestamp,
     },
 };
 use async_trait::async_trait;
@@ -97,8 +98,8 @@ pub struct GrpcBlockchainScanner<KM> {
     client: tari_rpc::base_node_client::BaseNodeClient<Channel>,
     /// Connection timeout
     timeout: Duration,
-    /// key manager used for the keys
-    pub key_managers: Vec<KM>,
+    /// Each key manager used for the keys, with the id its outputs are tagged with
+    key_managers: Vec<(i64, KM)>,
     current_in_progress: InProgressScan,
     number_processing_threads: usize,
 }
@@ -108,17 +109,17 @@ where
     KM: TransactionKeyManagerInterface,
 {
     /// Create a new GRPC scanner with the given base URL
-    pub async fn new(base_url: String, key_managers: Vec<KM>, number_processing_threads: usize) -> WalletResult<Self> {
+    pub async fn new(
+        base_url: String,
+        key_managers: Vec<(i64, KM)>,
+        number_processing_threads: usize,
+    ) -> WalletResult<Self> {
         let thread_count = if number_processing_threads > 0 {
             number_processing_threads
         } else {
             (num_cpus::get().saturating_sub(2)).max(1)
         };
-        if key_managers.is_empty() {
-            return Err(WalletError::ConfigurationError(
-                "At least one key manager must be specified".to_string(),
-            ));
-        }
+        check_key_managers(&key_managers)?;
         let timeout = Duration::from_secs(30);
         let channel = Channel::from_shared(base_url.clone())
             .map_err(|e| {
@@ -153,7 +154,7 @@ where
     pub async fn with_timeout(
         base_url: String,
         timeout: Duration,
-        key_managers: Vec<KM>,
+        key_managers: Vec<(i64, KM)>,
         number_processing_threads: usize,
     ) -> WalletResult<Self> {
         let thread_count = if number_processing_threads > 0 {
@@ -161,11 +162,7 @@ where
         } else {
             (num_cpus::get().saturating_sub(2)).max(1)
         };
-        if key_managers.is_empty() {
-            return Err(WalletError::ConfigurationError(
-                "At least one key manager must be specified".to_string(),
-            ));
-        }
+        check_key_managers(&key_managers)?;
 
         let channel = Channel::from_shared(base_url.clone())
             .map_err(|e| {
@@ -213,11 +210,8 @@ where
     }
 
     /// Scan for regular recoverable outputs using encrypted data decryption
-    pub fn scan_for_recoverable_output(
-        &self,
-        output: &TransactionOutput,
-    ) -> WalletResult<Option<(WalletOutput, usize)>> {
-        for (index, key_manager) in self.key_managers.iter().enumerate() {
+    pub fn scan_for_recoverable_output(&self, output: &TransactionOutput) -> WalletResult<Option<(WalletOutput, i64)>> {
+        for (account_id, key_manager) in &self.key_managers {
             if let Some((commitment_mask, value, memo, provenance)) = key_manager.try_output_key_recovery(
                 &output.commitment,
                 &output.encrypted_data,
@@ -236,7 +230,7 @@ where
                 }
                 let memo = memo_for_provenance(memo, provenance);
                 return WalletOutput::new_imported(value, commitment_mask, memo, output.clone(), key_manager)
-                    .map_or_else(|_| Ok(None), |wallet_output| Ok(Some((wallet_output, index))));
+                    .map_or_else(|_| Ok(None), |wallet_output| Ok(Some((wallet_output, *account_id))));
             }
         }
         Ok(None)
@@ -371,7 +365,7 @@ where
     }
 
     /// Scan a single block for wallet outputs using the provided entropy
-    pub async fn scan_block(&mut self, block_height: u64) -> WalletResult<Vec<(WalletOutput, usize)>> {
+    pub async fn scan_block(&mut self, block_height: u64) -> WalletResult<Vec<(WalletOutput, i64)>> {
         let mut wallet_outputs = Vec::new();
 
         // Get all outputs from the block
@@ -619,11 +613,11 @@ where
                 pool.install(|| {
                     tari_block.body.outputs().par_iter().for_each(|output| {
                         match download_scanner.scan_for_recoverable_output(output) {
-                            Ok(Some((wallet_output, index))) => {
+                            Ok(Some((wallet_output, account_id))) => {
                                 wallet_outputs.write().expect("wallet_outputs lock poisoned").push((
                                     output.hash(),
                                     wallet_output,
-                                    index,
+                                    account_id,
                                 ));
                             },
                             Ok(None) => {},
@@ -731,7 +725,7 @@ where
 pub struct GrpcScannerBuilder<KM> {
     base_url: Option<String>,
     timeout: Option<Duration>,
-    key_managers: Vec<KM>,
+    key_managers: Vec<(i64, KM)>,
     number_processing_threads: usize,
 }
 
@@ -778,10 +772,10 @@ where
         self
     }
 
-    /// Set the key manager for wallet key integration
+    /// Add a key manager for wallet key integration; the outputs it recovers are tagged with `id`
     #[must_use]
-    pub fn with_key_manager(mut self, key_manager: KM) -> Self {
-        self.key_managers.push(key_manager);
+    pub fn with_key_manager(mut self, id: i64, key_manager: KM) -> Self {
+        self.key_managers.push((id, key_manager));
         self
     }
 
@@ -936,15 +930,15 @@ mod tests {
         };
         use tonic::transport::Channel;
 
-        use super::super::{GrpcBlockchainScanner, InProgressScan, tari_rpc};
+        use super::super::{GrpcBlockchainScanner, InProgressScan, WalletError, tari_rpc};
 
-        fn scanner(key_manager: KeyManager) -> GrpcBlockchainScanner<KeyManager> {
+        fn scanner(key_managers: Vec<(i64, KeyManager)>) -> GrpcBlockchainScanner<KeyManager> {
             // Never connected: the check reads no chain data
             let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
             GrpcBlockchainScanner {
                 client: tari_rpc::base_node_client::BaseNodeClient::new(channel),
                 timeout: Duration::from_secs(1),
-                key_managers: vec![key_manager],
+                key_managers,
                 current_in_progress: InProgressScan::new_empty(),
                 number_processing_threads: 1,
             }
@@ -1033,7 +1027,7 @@ mod tests {
                     MemoField::new_empty(),
                 ),
             ];
-            let scanner = scanner(key_manager);
+            let scanner = scanner(vec![(0, key_manager)]);
 
             let [payment, nop, burn, with_covenant] = outputs.map(|output| {
                 scanner
@@ -1068,7 +1062,7 @@ mod tests {
                 Covenant::default(),
                 claims,
             );
-            let (wallet_output, _) = scanner(key_manager)
+            let (wallet_output, _) = scanner(vec![(0, key_manager)])
                 .scan_for_recoverable_output(&output)
                 .unwrap()
                 .expect("recovered");
@@ -1076,6 +1070,40 @@ mod tests {
             assert!(!memo.is_transaction_info());
             assert!(memo.get_sent_hashes().is_none() && memo.get_amount().is_none() && memo.get_fee().is_none());
             assert_eq!(memo.get_payment_id(), b"ref-42".to_vec());
+        }
+
+        #[tokio::test]
+        async fn an_output_is_tagged_with_the_id_of_the_key_manager_that_recovered_it() {
+            let first = KeyManager::new_random().unwrap();
+            let second = KeyManager::new_random().unwrap();
+            let output = received(
+                &second,
+                OutputType::Standard,
+                push_pubkey_script(&second.get_spend_key().pub_key),
+                Covenant::default(),
+                MemoField::new_empty(),
+            );
+            let (_, id) = scanner(vec![(7, first), (3, second)])
+                .scan_for_recoverable_output(&output)
+                .unwrap()
+                .expect("recovered");
+            assert_eq!(id, 3);
+        }
+
+        #[tokio::test]
+        async fn duplicate_key_manager_ids_are_rejected() {
+            let key_managers = vec![
+                (5, KeyManager::new_random().unwrap()),
+                (5, KeyManager::new_random().unwrap()),
+            ];
+            let err = GrpcBlockchainScanner::new("http://127.0.0.1:1".to_string(), key_managers, 1)
+                .await
+                .err()
+                .expect("duplicate ids are rejected");
+            assert!(
+                matches!(err, WalletError::ConfigurationError(_)),
+                "unexpected error: {err}"
+            );
         }
     }
 }

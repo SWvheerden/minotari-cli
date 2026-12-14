@@ -79,8 +79,6 @@ pub enum BlockProcessorError {
 /// let events = processor.into_wallet_events();
 /// ```
 pub struct BlockProcessor<E: EventSender = NoopEventSender> {
-    /// Mapping of wallet index to account ID for active scanning set.
-    wallet_index_to_account_id: Vec<i64>,
     /// Account view keys indexed by account ID.
     account_view_keys: HashMap<i64, PrivateKey>,
     /// Accumulated wallet events for the current processing session.
@@ -151,12 +149,10 @@ impl BlockProcessor<NoopEventSender> {
     ///
     /// # Arguments
     ///
-    /// * `accounts` - Ordered list mapping scanner wallet index to (account_id, account_view_key)
+    /// * `accounts` - The (account_id, account_view_key) of every account in the scan, in any order
     pub fn new(accounts: Vec<(i64, PrivateKey)>, required_confirmations: u64) -> Self {
-        let (wallet_index_to_account_id, account_view_keys) = Self::build_account_mappings(accounts);
         Self {
-            wallet_index_to_account_id,
-            account_view_keys,
+            account_view_keys: accounts.into_iter().collect(),
             wallet_events: Vec::new(),
             event_sender: NoopEventSender,
             current_block: None,
@@ -180,7 +176,7 @@ impl<E: EventSender> BlockProcessor<E> {
     ///
     /// # Arguments
     ///
-    /// * `accounts` - Ordered list mapping scanner wallet index to (account_id, account_view_key)
+    /// * `accounts` - The (account_id, account_view_key) of every account in the scan, in any order
     /// * `event_sender` - Implementation of [`EventSender`] for event notifications
     /// * `has_pending_outbound` - Whether there are pending outbound transactions
     ///   that should be matched against scanned inputs
@@ -190,10 +186,8 @@ impl<E: EventSender> BlockProcessor<E> {
         has_pending_outbound: bool,
         required_confirmations: u64,
     ) -> Self {
-        let (wallet_index_to_account_id, account_view_keys) = Self::build_account_mappings(accounts);
         Self {
-            wallet_index_to_account_id,
-            account_view_keys,
+            account_view_keys: accounts.into_iter().collect(),
             wallet_events: Vec::new(),
             event_sender,
             current_block: None,
@@ -206,12 +200,6 @@ impl<E: EventSender> BlockProcessor<E> {
             send_block: None,
             unmatched_inputs: HashMap::new(),
         }
-    }
-
-    fn build_account_mappings(accounts: Vec<(i64, PrivateKey)>) -> (Vec<i64>, HashMap<i64, PrivateKey>) {
-        let wallet_index_to_account_id = accounts.iter().map(|(account_id, _)| *account_id).collect();
-        let account_view_keys = accounts.into_iter().collect();
-        (wallet_index_to_account_id, account_view_keys)
     }
 
     fn account_view_key(&self, account_id: i64) -> Result<&PrivateKey, BlockProcessorError> {
@@ -421,14 +409,10 @@ impl<E: EventSender> BlockProcessor<E> {
         let mut generated_events: Vec<(i64, WalletEvent)> = Vec::new();
         let mut request_ids = Vec::new();
 
-        for (hash, output, wallet_idx) in &block.wallet_outputs {
-            let Some(mapped_account_id) = self.wallet_index_to_account_id.get(*wallet_idx).copied() else {
-                continue;
-            };
-
+        for (hash, output, output_account_id) in &block.wallet_outputs {
             // The scanner gives an output to the first account of the scan that can read it, so accounts scanned
             // together never both store a shared output; accounts scanned separately each do.
-            if mapped_account_id != account_id {
+            if *output_account_id != account_id {
                 continue;
             }
             // The row key and tx_id are built from `hash`, so it must be the output's own.
@@ -945,10 +929,8 @@ impl<E: EventSender> BlockProcessor<E> {
             request_ids: Vec::new(),
         });
         send_block.inputs.extend(block.inputs.iter().copied());
-        for (hash, output, wallet_idx) in &block.wallet_outputs {
-            if self.wallet_index_to_account_id.get(*wallet_idx).copied() == Some(account_id)
-                && *hash == output.output_hash()
-            {
+        for (hash, output, output_account_id) in &block.wallet_outputs {
+            if *output_account_id == account_id && *hash == output.output_hash() {
                 send_block.wallet_outputs.insert(*hash);
             }
         }
@@ -1482,6 +1464,9 @@ mod tests {
         _dir: TempDir,
     }
 
+    /// The id of the account [`test_wallet`] creates in its fresh database, which [`block`] tags outputs with.
+    const ACCOUNT_ID: i64 = 1;
+
     fn test_wallet() -> TestWallet {
         let dir = tempfile::tempdir().expect("temp dir");
         let pool = init_db(dir.path().join("processor.db")).expect("init db");
@@ -1489,6 +1474,7 @@ mod tests {
         let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
         create_account(&conn, "default", &wallet, "password").unwrap();
         let account_id = get_account_by_name(&conn, "default").unwrap().unwrap().id;
+        assert_eq!(account_id, ACCOUNT_ID);
         let view_key = KeyManager::new(wallet).unwrap().get_private_view_key();
         TestWallet {
             pool,
@@ -1539,7 +1525,10 @@ mod tests {
             height,
             #[allow(clippy::cast_possible_truncation)]
             block_hash: FixedHash::from([200u8.wrapping_add(height as u8); 32]),
-            wallet_outputs: wallet_outputs.into_iter().map(|o| (o.output_hash(), o, 0)).collect(),
+            wallet_outputs: wallet_outputs
+                .into_iter()
+                .map(|o| (o.output_hash(), o, ACCOUNT_ID))
+                .collect(),
             inputs,
             mined_timestamp: 1_700_000_000,
         }
@@ -3812,7 +3801,7 @@ mod tests {
 
         let a = test_wallet_output(10_000, 1);
         let mut found = block(10, Vec::new(), Vec::new());
-        found.wallet_outputs = vec![(a.output_hash(), a.clone(), 0), (a.output_hash(), a, 1)];
+        found.wallet_outputs = vec![(a.output_hash(), a.clone(), first), (a.output_hash(), a, second)];
         for _ in 0..2 {
             for account_id in [first, second] {
                 process(&mut processor, &conn, account_id, std::slice::from_ref(&found));
@@ -3823,6 +3812,63 @@ mod tests {
             assert_eq!(ledger_counts(&conn, account_id), (1, 0));
             assert_eq!(total(&conn, account_id), 10_000);
         }
+    }
+
+    /// Ids of `test_wallet`'s account and of two more accounts, with a processor built from all three.
+    fn three_accounts(wallet: &TestWallet, conn: &Connection) -> ([i64; 3], BlockProcessor) {
+        let mut ids = [wallet.account_id; 3];
+        for (id, name) in ids.iter_mut().skip(1).zip(["second", "third"]) {
+            let seed = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+            create_account(conn, name, &seed, "password").unwrap();
+            *id = get_account_by_name(conn, name).unwrap().unwrap().id;
+        }
+        let accounts = ids.iter().map(|id| (*id, wallet.view_key.clone())).collect();
+        (ids, BlockProcessor::new(accounts, 3))
+    }
+
+    #[test]
+    fn an_output_is_stored_only_for_the_account_it_is_tagged_with() {
+        let wallet = test_wallet();
+        let conn = wallet.pool.get().expect("conn");
+        let ([_, second, third], mut processor) = three_accounts(&wallet, &conn);
+        let a = test_wallet_output(10_000, 1);
+        let mut found = block(10, Vec::new(), Vec::new());
+        found.wallet_outputs = vec![(a.output_hash(), a.clone(), third)];
+
+        process(&mut processor, &conn, second, std::slice::from_ref(&found));
+        assert!(instances(&conn, second, &a).is_empty());
+        assert_eq!(ledger_counts(&conn, second), (0, 0));
+        assert_eq!(displayed_count(&conn, second), 0);
+
+        process(&mut processor, &conn, third, &[found]);
+        assert_eq!(instances(&conn, third, &a).len(), 1);
+        assert_eq!(ledger_counts(&conn, third), (1, 0));
+        assert_eq!(total(&conn, third), 10_000);
+        assert_eq!(displayed_count(&conn, third), 1);
+    }
+
+    #[test]
+    fn change_tagged_with_another_account_does_not_match_the_send() {
+        // The status of the first account's send after a block holding its inputs, and its change tagged with the
+        // account at `tagged`
+        let status_with_change_tagged = |tagged: usize| {
+            let wallet = test_wallet();
+            let conn = wallet.pool.get().expect("conn");
+            let (ids, mut processor) = three_accounts(&wallet, &conn);
+            processor.set_has_pending_outbound(true);
+            let send = record_send(&wallet, &conn, 1, &[1, 2], Some(3));
+            let change = send.change.clone().unwrap();
+            let mut mined = block(50, Vec::new(), send.input_hashes.clone());
+            mined.wallet_outputs = vec![(change.output_hash(), change, ids[tagged])];
+            process(&mut processor, &conn, ids[0], &[mined]);
+            completed(&conn, send.tx_id).status
+        };
+
+        assert_eq!(status_with_change_tagged(1), db::CompletedTransactionStatus::Broadcast);
+        assert_eq!(
+            status_with_change_tagged(0),
+            db::CompletedTransactionStatus::MinedUnconfirmed
+        );
     }
 
     #[test]
@@ -4223,7 +4269,10 @@ mod tests {
         let conn = wallet.pool.get().expect("conn");
         let a = test_wallet_output(10_000, 1);
         let mut listed = block(10, Vec::new(), Vec::new());
-        listed.wallet_outputs = vec![(a.output_hash(), a.clone(), 0), (hash(77), a.clone(), 0)];
+        listed.wallet_outputs = vec![
+            (a.output_hash(), a.clone(), wallet.account_id),
+            (hash(77), a.clone(), wallet.account_id),
+        ];
         process(&mut processor(&wallet, false), &conn, wallet.account_id, &[listed]);
 
         let rows: i64 = conn

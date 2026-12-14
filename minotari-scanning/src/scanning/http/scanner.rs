@@ -9,7 +9,8 @@ use crate::{
     errors::{ScanningError, WalletError, WalletResult},
     http::models::{HttpBlockHeader, HttpTipInfoResponse, IncompleteScannedOutput, ScanningOutputStruct},
     scanning::{
-        BlockScanResult, InProgressScan, ScanConfig, TipInfo, interface::BlockchainScanner, validate_mined_timestamp,
+        BlockScanResult, InProgressScan, ScanConfig, TipInfo, check_key_managers, interface::BlockchainScanner,
+        validate_mined_timestamp,
     },
 };
 use async_trait::async_trait;
@@ -138,7 +139,8 @@ pub struct HttpBlockchainScanner<KM> {
     base_url: String,
     /// Request timeout (native targets only)
     timeout: Duration,
-    key_managers: Vec<KM>,
+    /// Each key manager with the id its outputs are tagged with
+    key_managers: Vec<(i64, KM)>,
     current_in_progress: InProgressScan,
     thread_count: usize,
     max_error_retries: u32,
@@ -150,7 +152,11 @@ where
     KM: TransactionKeyManagerInterface,
 {
     /// Create a new HTTP scanner with the given base URL
-    pub async fn new(base_url: String, key_managers: Vec<KM>, number_processing_threads: usize) -> WalletResult<Self> {
+    pub async fn new(
+        base_url: String,
+        key_managers: Vec<(i64, KM)>,
+        number_processing_threads: usize,
+    ) -> WalletResult<Self> {
         let timeout = Duration::from_secs(30);
         let max_error_retries = 3;
         let error_backoff_base_secs = 2;
@@ -169,7 +175,7 @@ where
     pub async fn with_timeout(
         base_url: String,
         timeout: Duration,
-        key_managers: Vec<KM>,
+        key_managers: Vec<(i64, KM)>,
         number_processing_threads: usize,
         max_error_retries: u32,
         error_backoff_base_secs: u64,
@@ -179,11 +185,7 @@ where
         } else {
             (num_cpus::get().saturating_sub(2)).max(1)
         };
-        if key_managers.is_empty() {
-            return Err(WalletError::ConfigurationError(
-                "At least one key manager must be specified".to_string(),
-            ));
-        }
+        check_key_managers(&key_managers)?;
 
         let client = Client::builder()
             .http2_initial_stream_window_size(HTTP2_INITIAL_WINDOW_SIZE)
@@ -437,14 +439,14 @@ where
         &self,
         output: &ScanningOutputStruct,
     ) -> WalletResult<Option<IncompleteScannedOutput>> {
-        for (index, key_manager) in self.key_managers.iter().enumerate() {
+        for (account_id, key_manager) in &self.key_managers {
             if let Some((commitment_mask, value, memo, provenance)) = key_manager.try_output_key_recovery(
                 &output.commitment,
                 &output.encrypted_data,
                 &output.sender_offset_public_key,
             )? {
                 let output =
-                    IncompleteScannedOutput::new(output, value, commitment_mask, memo, index, provenance.into())?;
+                    IncompleteScannedOutput::new(output, value, commitment_mask, memo, *account_id, provenance.into())?;
                 return Ok(Some(output));
             }
         }
@@ -858,13 +860,14 @@ where
                                         tx_output,
                                         scanner
                                             .key_managers
-                                            .get(output.key_manager_index)
+                                            .iter()
+                                            .find_map(|(id, km)| (*id == output.account_id).then_some(km))
                                             .expect("should exist"),
                                     )?;
                                     if let Some(final_output) = final_output_optional {
                                         block
                                             .wallet_outputs
-                                            .push((output_hash, final_output, output.key_manager_index))
+                                            .push((output_hash, final_output, output.account_id))
                                     }
                                 }
                             }
@@ -1038,5 +1041,74 @@ mod tests {
         let clean = sanitize_node_text(&forged);
         assert!(!clean.chars().any(char::is_control));
         assert_eq!(clean.chars().count(), MAX_NODE_TEXT_CHARS);
+    }
+
+    mod tagging {
+        use tari_script::push_pubkey_script;
+        use tari_transaction_components::{
+            MicroMinotari,
+            key_manager::KeyManager,
+            rpc::models::MinimalUtxoSyncInfo,
+            test_helpers::{TestParams, create_wallet_output_with_data},
+            transaction_components::OutputFeatures,
+        };
+        use tari_utilities::ByteArray;
+
+        use super::*;
+
+        #[test]
+        fn an_output_is_tagged_with_the_id_of_the_key_manager_that_recovered_it() {
+            let first = KeyManager::new_random().unwrap();
+            let second = KeyManager::new_random().unwrap();
+            let output = create_wallet_output_with_data(
+                push_pubkey_script(&second.get_spend_key().pub_key),
+                OutputFeatures::default(),
+                &TestParams::new(&second),
+                MicroMinotari(10_000),
+                &second,
+            )
+            .unwrap()
+            .to_transaction_output()
+            .unwrap();
+            let summary = ScanningOutputStruct::try_from(MinimalUtxoSyncInfo {
+                output_hash: output.hash().to_vec(),
+                commitment: output.commitment.to_vec(),
+                encrypted_data: output.encrypted_data.to_byte_vec(),
+                sender_offset_public_key: output.sender_offset_public_key.to_vec(),
+            })
+            .unwrap();
+            // Never connected: the check reads no chain data
+            let scanner = HttpBlockchainScanner {
+                client: Client::new(),
+                base_url: String::new(),
+                timeout: Duration::from_secs(1),
+                key_managers: vec![(7, first), (3, second)],
+                current_in_progress: InProgressScan::new_empty(),
+                thread_count: 1,
+                max_error_retries: 0,
+                error_backoff_base_secs: 0,
+            };
+            let scanned = scanner
+                .scan_for_recoverable_output(&summary)
+                .unwrap()
+                .expect("recovered");
+            assert_eq!(scanned.account_id, 3);
+        }
+
+        #[tokio::test]
+        async fn duplicate_key_manager_ids_are_rejected() {
+            let key_managers = vec![
+                (5, KeyManager::new_random().unwrap()),
+                (5, KeyManager::new_random().unwrap()),
+            ];
+            let err = HttpBlockchainScanner::new("http://127.0.0.1:1".to_string(), key_managers, 1)
+                .await
+                .err()
+                .expect("duplicate ids are rejected");
+            assert!(
+                matches!(err, WalletError::ConfigurationError(_)),
+                "unexpected error: {err}"
+            );
+        }
     }
 }
