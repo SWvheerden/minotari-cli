@@ -74,7 +74,8 @@ pub struct IncompleteScannedOutput {
     pub sender_offset_public_key: CompressedPublicKey,
     pub encrypted_data: EncryptedData,
     pub memo: MemoField,
-    pub key_manager_index: usize,
+    /// The id the caller gave the key manager that recovered the output
+    pub account_id: i64,
     pub provenance: SpendProvenance,
 }
 
@@ -84,7 +85,7 @@ impl IncompleteScannedOutput {
         value: MicroMinotari,
         commitment_mask_key_id: TariKeyId,
         memo: MemoField,
-        index: usize,
+        account_id: i64,
         provenance: SpendProvenance,
     ) -> Result<Self, WalletError> {
         let output_hash = FixedHash::try_from(scanning_info.min_info.output_hash.clone())
@@ -97,7 +98,7 @@ impl IncompleteScannedOutput {
             sender_offset_public_key: scanning_info.sender_offset_public_key.clone(),
             encrypted_data: scanning_info.encrypted_data.clone(),
             memo: memo_for_provenance(memo, provenance),
-            key_manager_index: index,
+            account_id,
             provenance,
         })
     }
@@ -187,7 +188,7 @@ mod test {
             sender_offset_public_key: output.sender_offset_public_key.clone(),
             encrypted_data: output.encrypted_data.clone(),
             memo: MemoField::new_empty(),
-            key_manager_index: 0,
+            account_id: 0,
             provenance,
         }
     }

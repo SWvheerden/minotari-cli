@@ -116,7 +116,8 @@ use crate::{
         },
         fee_estimator::{estimated_output_size_for_recipients, one_sided_output_sizes},
         fund_locker::{
-            ExclusiveSpendCheckPending, check_replay_allowed, lock_expiry_at, payload_lifetime, validate_fee_per_gram,
+            AccountRescanPending, ExclusiveSpendCheckPending, check_replay_allowed, lock_expiry_at, payload_lifetime,
+            validate_fee_per_gram,
         },
         idempotency::{
             IdempotencyBinding, IdempotencyConflict, IdempotencyOperation, RequestFingerprint, loggable_error,
@@ -511,6 +512,12 @@ impl TransactionSender {
         // As in `FundLocker`: selection must not see an output stored before the exclusive-spend check ran
         if !db::is_exclusive_spend_checked(&transaction, self.account.id)? {
             return Err(ExclusiveSpendCheckPending {
+                account_id: self.account.id,
+            }
+            .into());
+        }
+        if db::is_account_rescan_pending(&transaction, self.account.id)? {
+            return Err(AccountRescanPending {
                 account_id: self.account.id,
             }
             .into());
@@ -1848,6 +1855,37 @@ mod tests {
         reserve(&sender, &pool, "k", 1_000).expect("reservation after the check");
         assert_eq!(pending_transaction_count(&pool), 1);
         assert!(locked_output_count(&pool) > 0);
+    }
+
+    #[test]
+    fn a_send_is_refused_until_the_pending_rescan_has_run() {
+        let (pool, _temp) = setup_funded_wallet(3);
+        let sender = sender_for(&pool);
+        let set_pending = |pending: bool| {
+            pool.get()
+                .expect("conn")
+                .execute(
+                    "UPDATE accounts SET mapping_rescan_pending = :pending WHERE id = :id",
+                    named_params! { ":pending": pending, ":id": sender.account.id },
+                )
+                .expect("set pending");
+        };
+        set_pending(true);
+
+        let refused = reserve(&sender, &pool, "k", 1_000).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<AccountRescanPending>(),
+            Some(&AccountRescanPending {
+                account_id: sender.account.id
+            })
+        );
+        assert_eq!(pending_transaction_count(&pool), 0);
+        assert_eq!(locked_output_count(&pool), 0);
+
+        // As the rescan leaves it
+        set_pending(false);
+        reserve(&sender, &pool, "k", 1_000).expect("reservation after the rescan");
+        assert_eq!(pending_transaction_count(&pool), 1);
     }
 
     #[test]

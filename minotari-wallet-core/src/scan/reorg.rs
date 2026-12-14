@@ -105,6 +105,37 @@ pub async fn handle_reorgs(
     }
 }
 
+/// Rolls `account_id` back to nothing and clears its pending-rescan flag (set by migration 42 on every account of a
+/// wallet with two or more accounts, whose earlier scans may have stored outputs under the wrong account), in one
+/// transaction, so the next scan rebuilds the account from its birthday. Returns the rollback, to be reported after
+/// the commit, or `None` if the flag was not set.
+pub fn reset_pending_rescan(
+    conn: &mut Connection,
+    account_id: i64,
+    webhook_config: Option<WebhookTriggerConfig>,
+) -> Result<Option<ReorgInformation>, anyhow::Error> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !db::is_account_rescan_pending(&tx, account_id)? {
+        return Ok(None);
+    }
+    let info = rollback_from_height(&tx, account_id, 0, webhook_config)?;
+    tx.execute(
+        "UPDATE accounts SET mapping_rescan_pending = 0 WHERE id = :account_id",
+        rusqlite::named_params! { ":account_id": account_id },
+    )?;
+    tx.commit()?;
+    info!(
+        target: "audit",
+        account_id = account_id,
+        rolled_back_blocks = info.rolled_back_blocks_count,
+        invalidated_outputs = info.invalidated_output_hashes.len(),
+        cancelled_transactions = info.cancelled_transaction_ids.len(),
+        reorganized_transactions = info.reorganized_displayed_transactions.len();
+        "Pending rescan: rolled the account back to rescan it from its birthday"
+    );
+    Ok(Some(info))
+}
+
 pub fn rollback_from_height(
     tx: &Connection,
     account_id: i64,

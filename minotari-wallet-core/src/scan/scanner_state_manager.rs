@@ -32,13 +32,13 @@ impl ScannerStateManager {
     ) -> Result<(&mut HttpBlockchainScanner<KeyManager>, ScanConfig), ScanError> {
         // Only recreate scanner if accounts change
         if self.scanner.is_none() || self.active_account_ids != new_active_account_ids {
-            let active_key_managers: Vec<KeyManager> = new_active_account_ids
+            let active_key_managers = new_active_account_ids
                 .iter()
                 .map(|account_id| {
                     all_targets
                         .iter()
                         .find(|target| target.account.id == *account_id)
-                        .map(|target| target.key_manager.clone())
+                        .map(|target| (*account_id, target.key_manager.clone()))
                         .ok_or_else(|| ScanError::Fatal(anyhow::anyhow!("Unknown active account id: {}", account_id)))
                 })
                 .collect::<Result<Vec<_>, _>>()?;

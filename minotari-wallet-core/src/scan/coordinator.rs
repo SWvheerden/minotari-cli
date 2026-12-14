@@ -265,44 +265,57 @@ impl ScanCoordinator {
                 return Ok(None);
             }
         }
-        let reorg_result = unless_cancelled(
-            cancel,
-            reorg::handle_reorgs(scanner, conn, account.id, self.webhook_config.clone()),
-        )
-        .await;
-        let Some(reorg_result) = reorg_result else {
-            return Ok(None);
-        };
-        let reorg_result = reorg_result.map_err(ScanError::Fatal)?;
+        let rescan =
+            reorg::reset_pending_rescan(conn, account.id, self.webhook_config.clone()).map_err(ScanError::Fatal)?;
+        let next_block = if let Some(info) = rescan {
+            // No tips are left, so there is nothing for the reorg check to compare; the scan restarts at the birthday
+            let Some(birthday) = self
+                .report_rollback(&account, info, 0, scanning_offset, wallet_client, scanner, cancel)
+                .await?
+            else {
+                return Ok(None);
+            };
+            birthday
+        } else {
+            let reorg_result = unless_cancelled(
+                cancel,
+                reorg::handle_reorgs(scanner, conn, account.id, self.webhook_config.clone()),
+            )
+            .await;
+            let Some(reorg_result) = reorg_result else {
+                return Ok(None);
+            };
+            let reorg_result = reorg_result.map_err(ScanError::Fatal)?;
 
-        let next_block = match reorg_result.reorg_information {
-            Some(info) => {
-                let resume_height = self
-                    .report_rollback(
-                        &account,
-                        info,
-                        reorg_result.resume_height,
-                        scanning_offset,
-                        wallet_client,
-                        scanner,
-                        cancel,
-                    )
-                    .await?;
-                let Some(resume_height) = resume_height else {
-                    return Ok(None);
-                };
-                resume_height
-            },
-            // Use birthday logic
-            None if reorg_result.resume_height == 0 => {
-                let birthday =
-                    unless_cancelled(cancel, self.birthday_height(&account, scanning_offset, wallet_client)).await;
-                let Some(birthday) = birthday else {
-                    return Ok(None);
-                };
-                birthday?
-            },
-            None => reorg_result.resume_height,
+            match reorg_result.reorg_information {
+                Some(info) => {
+                    let resume_height = self
+                        .report_rollback(
+                            &account,
+                            info,
+                            reorg_result.resume_height,
+                            scanning_offset,
+                            wallet_client,
+                            scanner,
+                            cancel,
+                        )
+                        .await?;
+                    let Some(resume_height) = resume_height else {
+                        return Ok(None);
+                    };
+                    resume_height
+                },
+                // Use birthday logic
+                None if reorg_result.resume_height == 0 => {
+                    let birthday =
+                        unless_cancelled(cancel, self.birthday_height(&account, scanning_offset, wallet_client)).await;
+                    let Some(birthday) = birthday else {
+                        return Ok(None);
+                    };
+                    birthday?
+                },
+                None => reorg_result.resume_height,
+            }
         };
 
         let monitor_state = MonitoringState::new();
@@ -1838,7 +1851,8 @@ impl ScanCoordinator {
         &self,
         key_manager: KeyManager,
     ) -> Result<HttpBlockchainScanner<KeyManager>, ScanError> {
-        HttpBlockchainScanner::new(self.base_url.clone(), vec![key_manager], OPTIMAL_SCANNING_THREADS)
+        // Only reads headers for reorg checks and is shared by every account, so the output tag is never read
+        HttpBlockchainScanner::new(self.base_url.clone(), vec![(0, key_manager)], OPTIMAL_SCANNING_THREADS)
             .await
             .map_err(|e| ScanError::Intermittent(e.to_string()))
     }
@@ -2003,7 +2017,8 @@ mod tests {
     /// next block download starting at the tip forks the tip first, after the
     /// header check that came before it saw the old block. The block at
     /// `bad_timestamp_at` has an out-of-range mined timestamp and the one at
-    /// `bad_hash_at` a malformed hash.
+    /// `bad_hash_at` a malformed hash. `late_birthday: Some((time, height))` puts the birthday of accounts born at or
+    /// after `time` at `height`.
     struct MockChain {
         tip: u64,
         fork_from: Arc<AtomicU64>,
@@ -2022,6 +2037,7 @@ mod tests {
         deleted_info: Option<GetUtxosDeletedInfoResponse>,
         bad_timestamp_at: Option<u64>,
         bad_hash_at: Option<u64>,
+        late_birthday: Option<(u64, u64)>,
     }
 
     type TipUtxos = (Vec<TransactionOutput>, Vec<Vec<u8>>);
@@ -2054,6 +2070,7 @@ mod tests {
                 deleted_info: None,
                 bad_timestamp_at: None,
                 bad_hash_at: None,
+                late_birthday: None,
             }
         }
 
@@ -2076,7 +2093,12 @@ mod tests {
             match request.url.path() {
                 "/get_height_at_time" if self.fail_birthday => ResponseTemplate::new(400),
                 "/get_height_at_time" => ResponseTemplate::new(200)
-                    .set_body_json(BIRTHDAY_HEIGHT)
+                    .set_body_json(match self.late_birthday {
+                        Some((time, height)) if query_param(request, "time").parse::<u64>().expect("time") >= time => {
+                            height
+                        },
+                        _ => BIRTHDAY_HEIGHT,
+                    })
                     .set_delay(hang_while(&self.slow_birthday)),
                 "/get_tip_info" => {
                     let delay = hang_while(&self.slow_tip);
@@ -3298,7 +3320,11 @@ mod tests {
         processor
             .process_block(
                 &conn,
-                &scanned(1400, vec![(output.output_hash(), output.clone(), 0)], Vec::new()),
+                &scanned(
+                    1400,
+                    vec![(output.output_hash(), output.clone(), account_id)],
+                    Vec::new(),
+                ),
                 account_id,
             )
             .expect("mined");
@@ -3951,6 +3977,412 @@ mod tests {
         assert_eq!(reorgs, MAX_REWINDS_WITHOUT_PROGRESS as usize + 2);
     }
 
+    /// Accounts scanned together while their scan cursors differ: the first is already scanned to the tip, the other
+    /// two start at the birthday and are each paid in the tip block.
+    mod accounts_at_different_heights {
+        use super::*;
+        use crate::scan::dh_memo_migration::output_with_memo;
+        use tari_transaction_components::transaction_components::MemoField;
+
+        const TIP: u64 = 1460;
+        /// The first account's birthday in days, which the mock chain puts above the tip, so the backfill leaves the
+        /// account out too
+        const LATE_BIRTHDAY_DAYS: u64 = 100_000;
+
+        struct Accounts {
+            setup: Setup,
+            /// The account each output in the tip block is paid to, with the output and its value
+            paid: Vec<(i64, TransactionOutput, u64)>,
+        }
+
+        /// The accounts, ahead first, and the rows to scan them with.
+        async fn accounts() -> (Accounts, Vec<AccountRow>) {
+            let wallets = [1_000, 2_000].map(|value| {
+                let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+                let key_manager = KeyManager::new(wallet.clone()).unwrap();
+                (
+                    wallet,
+                    output_with_memo(&key_manager, value, MemoField::new_empty(), true),
+                    value,
+                )
+            });
+            let mut chain = MockChain::new(TIP);
+            chain.late_birthday = Some((birthday_timestamp(LATE_BIRTHDAY_DAYS, 0).unwrap(), TIP + 1));
+            chain.tip_utxos.lock().expect("tip utxos").0 =
+                wallets.iter().map(|(_, output, _)| output.clone()).collect();
+            // For the backfill, which checks the outputs it finds are still unspent
+            chain.deleted_info = Some(GetUtxosDeletedInfoResponse {
+                utxos: wallets
+                    .iter()
+                    .map(|(_, output, _)| DeletedUtxoInfo {
+                        utxo_hash: output.hash().to_vec(),
+                        found_in_header: Some((TIP, block_hash(TIP))),
+                        spent_in_header: None,
+                    })
+                    .collect(),
+                best_block_hash: block_hash(TIP),
+                best_block_height: TIP,
+            });
+            let setup = setup_chain(TIP, chain, 1_000).await;
+            let conn = setup.pool.get().expect("conn");
+            conn.execute(
+                "UPDATE accounts SET birthday = ?1 WHERE id = ?2",
+                [LATE_BIRTHDAY_DAYS.cast_signed(), setup.account_id],
+            )
+            .expect("birthday");
+            let mut accounts = vec![account(&setup.pool)];
+            let mut paid = Vec::new();
+            for ((wallet, output, value), name) in wallets.into_iter().zip(["beta", "gamma"]) {
+                create_account(&conn, name, &wallet, "password").unwrap();
+                let account = get_account_by_name(&conn, name).unwrap().unwrap();
+                paid.push((account.id, output, value));
+                accounts.push(account);
+            }
+            drop(conn);
+            (Accounts { setup, paid }, accounts)
+        }
+
+        fn assert_each_output_is_held_by_its_own_account(accounts: &Accounts) {
+            let conn = accounts.setup.pool.get().expect("conn");
+            let held = |account_id: i64| -> Vec<Vec<u8>> {
+                let mut stmt = conn
+                    .prepare("SELECT output_hash FROM outputs WHERE account_id = ?1 AND deleted_at IS NULL")
+                    .unwrap();
+                stmt.query_map([account_id], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            let credits = |account_id: i64| -> Vec<i64> {
+                let mut stmt = conn
+                    .prepare("SELECT balance_credit FROM balance_changes WHERE account_id = ?1 AND balance_credit > 0")
+                    .unwrap();
+                stmt.query_map([account_id], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            let detected = |account_id: i64| -> i64 {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE account_id = ?1 AND event_type = 'OutputDetected'",
+                    [account_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+
+            let ahead = accounts.setup.account_id;
+            assert!(held(ahead).is_empty());
+            assert!(credits(ahead).is_empty());
+            assert_eq!(detected(ahead), 0);
+            for (account_id, output, value) in &accounts.paid {
+                assert_eq!(held(*account_id), vec![output.hash().to_vec()], "account {account_id}");
+                assert_eq!(credits(*account_id), vec![value.cast_signed()], "account {account_id}");
+                assert_eq!(detected(*account_id), 1, "account {account_id}");
+                assert_eq!(
+                    crate::db::get_balance(&conn, *account_id).unwrap().total,
+                    MicroMinotari(*value)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_full_scan_credits_each_output_to_the_account_it_pays() {
+            let (accounts, to_scan) = accounts().await;
+            accounts
+                .setup
+                .coordinator
+                .run(to_scan, "password", ScanMode::Full, 0, None)
+                .await
+                .expect("scan");
+            assert_each_output_is_held_by_its_own_account(&accounts);
+        }
+
+        #[tokio::test]
+        async fn a_fast_sync_credits_each_output_to_the_account_it_pays() {
+            let (accounts, to_scan) = accounts().await;
+            accounts
+                .setup
+                .coordinator
+                .run(to_scan, "password", ScanMode::FastSync { safety_buffer: 0 }, 0, None)
+                .await
+                .expect("scan");
+            assert_each_output_is_held_by_its_own_account(&accounts);
+        }
+
+        #[tokio::test]
+        async fn a_backfill_credits_each_output_to_the_account_it_pays() {
+            let (accounts, to_scan) = accounts().await;
+            accounts
+                .setup
+                .coordinator
+                .run_backfill(to_scan, "password", TIP, 0, None)
+                .await
+                .expect("backfill");
+            assert_each_output_is_held_by_its_own_account(&accounts);
+        }
+    }
+
+    /// A wallet of two accounts stored by a release at migration 41, whose scans may have stored outputs under the
+    /// wrong account.
+    mod pending_rescan {
+        #![allow(clippy::indexing_slicing)]
+        use super::*;
+        use crate::db::{get_accounts, is_account_rescan_pending};
+        use crate::scan::dh_memo_migration::output_with_memo;
+        use crate::transactions::fund_locker::{AccountRescanPending, FundLocker, LockFundsResult};
+        use tari_transaction_components::transaction_components::MemoField;
+
+        const TIP: u64 = 1500;
+
+        /// What each account held before the upgrade.
+        struct Stored {
+            account_id: i64,
+            output_id: i64,
+            pending_send: String,
+        }
+
+        /// The wallet after the upgrade, and what each account stored before it. The chain's tip block pays the
+        /// first account.
+        async fn wallet_from_migration_41() -> (Setup, Vec<Stored>) {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("coordinator.db");
+            // The accounts as `create_account` stores them, which writes columns of later migrations
+            let scratch = init_db(dir.path().join("scratch.db")).expect("scratch db");
+            let scratch = scratch.get().expect("conn");
+            let mut key_managers = Vec::new();
+            for name in ["alpha", "beta"] {
+                let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+                create_account(&scratch, name, &wallet, "password").unwrap();
+                key_managers.push(KeyManager::new(wallet).unwrap());
+            }
+
+            let mut conn = rusqlite::Connection::open(&path).expect("open");
+            conn.execute_batch("PRAGMA foreign_keys = ON;").expect("pragma");
+            crate::db::migrate_to_version(&mut conn, 41).expect("migration 41");
+            conn.execute(
+                "ATTACH DATABASE ?1 AS scratch",
+                [dir.path().join("scratch.db").to_str().unwrap()],
+            )
+            .expect("attach");
+            conn.execute(
+                "INSERT INTO accounts (friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday,
+                                       exclusive_spend_checked, dh_memo_checked)
+                 SELECT friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday, 1, 1
+                 FROM scratch.accounts ORDER BY id",
+                [],
+            )
+            .expect("accounts");
+            conn.execute("DETACH DATABASE scratch", []).expect("detach");
+
+            let mut stored = Vec::new();
+            for (account_id, key_manager) in (1..).zip(&key_managers) {
+                for height in [1, TIP] {
+                    insert_scanned_tip_block(&conn, account_id, height.cast_signed(), &block_hash(height))
+                        .expect("tip");
+                }
+                insert_displayed_transaction(
+                    &conn,
+                    &DisplayedTransaction {
+                        id: TxId::from(account_id.cast_unsigned()),
+                        ..mined_pending_send(account_id, TIP - 100)
+                    },
+                )
+                .expect("displayed");
+                let output = create_wallet_output_with_data(
+                    push_pubkey_script(&key_manager.get_spend_key().pub_key),
+                    OutputFeatures::default(),
+                    &TestParams::new(key_manager),
+                    MicroMinotari(50_000),
+                    key_manager,
+                )
+                .expect("wallet output");
+                let (output_id, _) = crate::db::insert_output(
+                    &conn,
+                    account_id,
+                    &key_manager.get_private_view_key(),
+                    &output.output_hash(),
+                    &output,
+                    1400,
+                    &FixedHash::try_from(block_hash(1400)).unwrap(),
+                    1_700_000_000,
+                    None,
+                    None,
+                    FixedHash::zero(),
+                    false,
+                )
+                .expect("output");
+                let key = format!("send-{account_id}");
+                let binding = IdempotencyBinding::new(
+                    Some(key.clone()),
+                    IdempotencyOperation::SendTransaction,
+                    RequestFingerprint::new(IdempotencyOperation::SendTransaction),
+                );
+                let pending_send = crate::db::create_pending_transaction(
+                    &conn,
+                    &key,
+                    &binding,
+                    account_id,
+                    true,
+                    MicroMinotari(0),
+                    MicroMinotari(0),
+                    MicroMinotari(0),
+                    chrono::Utc::now() + chrono::Duration::hours(1),
+                )
+                .expect("pending send");
+                crate::db::lock_output(&conn, output_id, &pending_send, chrono::Utc::now()).expect("lock");
+                stored.push(Stored {
+                    account_id,
+                    output_id,
+                    pending_send,
+                });
+            }
+            drop(conn);
+
+            let chain = MockChain::new(TIP);
+            chain.tip_utxos.lock().expect("tip utxos").0 = vec![output_with_memo(
+                &key_managers[0],
+                100_000,
+                MemoField::new_empty(),
+                true,
+            )];
+            let server = MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(chain)
+                .mount(&server)
+                .await;
+            let pool = init_db(path).expect("init db");
+            let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+            let coordinator = new_coordinator(&pool, &server, EventChannel::Unbounded(sender), 1_000);
+            let setup = Setup {
+                coordinator,
+                events,
+                pool,
+                account_id: stored[0].account_id,
+                server,
+                _dir: dir,
+            };
+            (setup, stored)
+        }
+
+        async fn scan_all(setup: &mut Setup) -> Vec<ProcessingEvent> {
+            let accounts = get_accounts(&setup.pool.get().expect("conn"), None).expect("accounts");
+            setup
+                .coordinator
+                .run(accounts, "password", ScanMode::Full, 0, None)
+                .await
+                .expect("scan");
+            drain(&mut setup.events)
+        }
+
+        fn is_pending(setup: &Setup, account_id: i64) -> bool {
+            is_account_rescan_pending(&setup.pool.get().expect("conn"), account_id).expect("flag")
+        }
+
+        fn lock(setup: &Setup, account_id: i64, key: &str) -> Result<LockFundsResult, anyhow::Error> {
+            FundLocker::new().lock(
+                &mut setup.pool.get().expect("conn"),
+                account_id,
+                MicroMinotari(500),
+                1,
+                MicroMinotari(1),
+                Some(1000),
+                IdempotencyBinding::new(
+                    Some(key.to_string()),
+                    IdempotencyOperation::LockFunds,
+                    RequestFingerprint::new(IdempotencyOperation::LockFunds),
+                ),
+                3600,
+                0,
+            )
+        }
+
+        #[tokio::test]
+        async fn every_account_is_rescanned_once_from_its_birthday() {
+            let (mut setup, stored) = wallet_from_migration_41().await;
+            for account in &stored {
+                assert!(is_pending(&setup, account.account_id));
+            }
+            let refused = lock(&setup, stored[0].account_id, "before").unwrap_err();
+            assert_eq!(
+                refused.downcast_ref::<AccountRescanPending>(),
+                Some(&AccountRescanPending {
+                    account_id: stored[0].account_id
+                })
+            );
+
+            let events = scan_all(&mut setup).await;
+
+            let conn = setup.pool.get().expect("conn");
+            for account in &stored {
+                let reorgs: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        ProcessingEvent::ReorgDetected(reorg) if reorg.account_id == account.account_id => Some(reorg),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reorgs.len(), 1, "account {}", account.account_id);
+                assert_eq!(reorgs[0].reorg_from_height, 0);
+                assert_eq!(reorgs[0].new_height, BIRTHDAY_HEIGHT);
+                assert!(!is_pending(&setup, account.account_id));
+                let tips = get_scanned_tip_blocks_by_account(&conn, account.account_id).expect("tips");
+                assert_eq!(tips.iter().map(|t| t.height).min(), Some(BIRTHDAY_HEIGHT));
+                let deleted: bool = conn
+                    .query_row(
+                        "SELECT deleted_at IS NOT NULL FROM outputs WHERE id = ?1",
+                        [account.output_id],
+                        |row| row.get(0),
+                    )
+                    .expect("output");
+                assert!(deleted, "the old output is rolled back");
+                let status: String = conn
+                    .query_row(
+                        "SELECT status FROM pending_transactions WHERE id = ?1",
+                        [&account.pending_send],
+                        |row| row.get(0),
+                    )
+                    .expect("pending send");
+                assert_eq!(status, "CANCELLED");
+            }
+            drop(conn);
+
+            let events = scan_all(&mut setup).await;
+            assert!(!events.iter().any(|e| matches!(e, ProcessingEvent::ReorgDetected(_))));
+            // Its only funds now are the tip block's output, still unconfirmed, so the lock is refused for that alone
+            let refused = lock(&setup, stored[0].account_id, "after").unwrap_err();
+            assert!(refused.downcast_ref::<AccountRescanPending>().is_none(), "{refused}");
+        }
+
+        #[tokio::test]
+        async fn a_reset_that_fails_before_its_commit_changes_nothing() {
+            let (setup, stored) = wallet_from_migration_41().await;
+            let account = &stored[0];
+            let mut conn = setup.pool.get().expect("conn");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_flag BEFORE UPDATE OF mapping_rescan_pending ON accounts
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+            )
+            .unwrap();
+
+            assert!(reorg::reset_pending_rescan(&mut conn, account.account_id, None).is_err());
+
+            assert!(is_pending(&setup, account.account_id));
+            let tips = get_scanned_tip_blocks_by_account(&conn, account.account_id).expect("tips");
+            assert_eq!(tips.len(), 2);
+            let (deleted, status): (bool, String) = conn
+                .query_row(
+                    "SELECT (SELECT deleted_at IS NOT NULL FROM outputs WHERE id = ?1),
+                            (SELECT status FROM pending_transactions WHERE id = ?2)",
+                    rusqlite::params![account.output_id, account.pending_send],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("rows");
+            assert!(!deleted);
+            assert_eq!(status, "PENDING");
+        }
+    }
+
     /// Memos of outputs paid to the wallet: the transaction details in one are claims by whoever sent it.
     mod received_memo_claims {
         #![allow(clippy::indexing_slicing)]
@@ -4071,8 +4503,9 @@ mod tests {
         }
 
         /// As [`block_b`] with spend, but the wallet's database is built, scanned to `B` and given its history as a
-        /// release at migration 40 left it, and only then opened by this one.
-        async fn block_b_from_migration_40() -> Block {
+        /// release at migration 40 left it, and only then opened by this one. With `second_account`, the wallet holds
+        /// another account.
+        async fn block_b_from_migration_40(second_account: bool) -> Block {
             let dir = tempfile::tempdir().expect("temp dir");
             let path = dir.path().join("coordinator.db");
             // The account as `create_account` stores it, which writes columns of later migrations
@@ -4080,6 +4513,10 @@ mod tests {
             let scratch = scratch.get().expect("conn");
             let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
             create_account(&scratch, "default", &wallet, "password").unwrap();
+            if second_account {
+                let other = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+                create_account(&scratch, "second", &other, "password").unwrap();
+            }
             let key_manager = get_account_by_name(&scratch, "default")
                 .unwrap()
                 .unwrap()
@@ -4103,7 +4540,11 @@ mod tests {
             )
             .expect("account");
             conn.execute("DETACH DATABASE scratch", []).expect("detach");
-            let account_id = conn.last_insert_rowid();
+            let account_id = conn
+                .query_row("SELECT id FROM accounts WHERE friendly_name = 'default'", [], |row| {
+                    row.get(0)
+                })
+                .expect("account id");
             for height in [1, 1500] {
                 insert_scanned_tip_block(&conn, account_id, height, &block_hash(height as u64)).expect("tip");
             }
@@ -4239,7 +4680,7 @@ mod tests {
                     .iter()
                     .map(|output| {
                         let output = recovered_with_raw_memo(key_manager, output.clone());
-                        (output.output_hash(), output, 0)
+                        (output.output_hash(), output, account_id)
                     })
                     .collect(),
                 inputs: inputs.to_vec(),
@@ -4364,13 +4805,29 @@ mod tests {
 
         #[tokio::test]
         async fn a_database_from_migration_40_is_cleaned_up_after_upgrading() {
-            let mut block = block_b_from_migration_40().await;
+            let mut block = block_b_from_migration_40(false).await;
             assert!(!is_checked(&block.setup), "an existing account is left to the clean-up");
             clean_up_block_b(&block);
 
             scan(&mut block.setup).await;
             assert_send_and_receipt(&block);
             assert_no_entry_has_the_claimed_payref(&block.setup);
+        }
+
+        #[tokio::test]
+        async fn a_multi_account_database_from_migration_40_keeps_no_claimed_payref_after_its_rescan() {
+            let mut block = block_b_from_migration_40(true).await;
+            scan(&mut block.setup).await;
+
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+            let events = drain(&mut block.setup.events);
+            assert!(events.iter().any(|e| matches!(
+                e,
+                ProcessingEvent::ReorgDetected(reorg) if reorg.reorg_from_height == 0 && reorg.new_height == BIRTHDAY_HEIGHT
+            )));
+            let conn = block.setup.pool.get().expect("conn");
+            let tips = get_scanned_tip_blocks_by_account(&conn, block.setup.account_id).expect("tips");
+            assert_eq!(tips.iter().map(|t| t.height).min(), Some(BIRTHDAY_HEIGHT));
         }
 
         #[tokio::test]

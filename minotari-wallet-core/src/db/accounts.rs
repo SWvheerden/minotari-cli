@@ -47,6 +47,16 @@ pub fn is_exclusive_spend_checked(conn: &Connection, account_id: i64) -> WalletD
     )?)
 }
 
+/// Whether the account still has to be rolled back and rescanned from its birthday before its outputs can be trusted
+/// (see `scan::reorg::reset_pending_rescan`). A new account starts clear.
+pub fn is_account_rescan_pending(conn: &Connection, account_id: i64) -> WalletDbResult<bool> {
+    Ok(conn.query_row(
+        "SELECT mapping_rescan_pending FROM accounts WHERE id = :account_id",
+        named_params! { ":account_id": account_id },
+        |row| row.get(0),
+    )?)
+}
+
 pub fn create_account(
     conn: &Connection,
     friendly_name: &str,

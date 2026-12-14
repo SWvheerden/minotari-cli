@@ -36,7 +36,7 @@ pub use http::scanner as http_scanner;
 pub use http_scanner::HttpBlockchainScanner;
 
 use crate::{
-    errors::{ScanningError, WalletResult},
+    errors::{ScanningError, WalletError, WalletResult},
     http::models::IncompleteScannedOutput,
 };
 
@@ -170,8 +170,9 @@ pub struct BlockScanResult {
     pub height: u64,
     /// Block hash
     pub block_hash: FixedHash,
-    /// Wallet outputs extracted from transaction outputs (hash, output)
-    pub wallet_outputs: Vec<(FixedHash, WalletOutput, usize)>,
+    /// Wallet outputs extracted from transaction outputs (hash, output, id the caller gave the key manager that
+    /// recovered it)
+    pub wallet_outputs: Vec<(FixedHash, WalletOutput, i64)>,
     /// Input hashes
     pub inputs: Vec<FixedHash>,
     /// Timestamp when block was mined
@@ -190,6 +191,22 @@ pub(crate) fn validate_mined_timestamp(height: u64, block_hash: &FixedHash, time
             ))
             .into()
         })
+}
+
+/// Rejects an empty key manager list, and duplicate ids, which would make the id an output is tagged with ambiguous.
+pub(crate) fn check_key_managers<KM>(key_managers: &[(i64, KM)]) -> WalletResult<()> {
+    if key_managers.is_empty() {
+        return Err(WalletError::ConfigurationError(
+            "At least one key manager must be specified".to_string(),
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    if let Some((id, _)) = key_managers.iter().find(|(id, _)| !ids.insert(*id)) {
+        return Err(WalletError::ConfigurationError(format!(
+            "Key manager id {id} is given more than once"
+        )));
+    }
+    Ok(())
 }
 
 /// Block header information
