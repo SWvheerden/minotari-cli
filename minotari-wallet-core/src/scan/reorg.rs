@@ -1,7 +1,10 @@
 use crate::{
     db::{self, WalletDbError, get_active_outputs_from_height},
     models::{PendingTransactionStatus, WalletEvent, WalletEventType},
-    scan::{ScanError, coordinator::scanner_error},
+    scan::{
+        ScanError,
+        coordinator::{local_error, scanner_error},
+    },
     transactions::DisplayedTransaction,
     webhooks::{WebhookTriggerConfig, utils::trigger_webhook_with_balance},
 };
@@ -90,12 +93,7 @@ pub async fn handle_reorgs(
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(WalletDbError::from)?;
         let reorg_info =
-            rollback_from_height(&tx, account_id, reorg_start_height, webhook_config).map_err(|e| match e
-                .downcast::<WalletDbError>()
-            {
-                Ok(e) => ScanError::DbError(e),
-                Err(e) => ScanError::Fatal(e),
-            })?;
+            rollback_from_height(&tx, account_id, reorg_start_height, webhook_config).map_err(local_error)?;
         tx.commit().map_err(WalletDbError::from)?;
         Ok(ReorgResult {
             resume_height: reorg_start_height,

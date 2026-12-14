@@ -267,7 +267,7 @@ impl ScanCoordinator {
             &key_manager,
             self.webhook_config.clone(),
         )
-        .map_err(ScanError::Fatal)?
+        .map_err(local_error)?
         {
             // Reported at once, as the rollback is committed; the scan resumes above the highest tip left, unless the
             // reorg check below finds a fork under it and reports that too
@@ -288,8 +288,7 @@ impl ScanCoordinator {
                 return Ok(None);
             }
         }
-        let rescan =
-            reorg::reset_pending_rescan(conn, account.id, self.webhook_config.clone()).map_err(ScanError::Fatal)?;
+        let rescan = reorg::reset_pending_rescan(conn, account.id, self.webhook_config.clone()).map_err(local_error)?;
         let next_block = if let Some(info) = rescan {
             // No tips are left, so there is nothing for the reorg check to compare; the scan restarts at the birthday
             let Some(birthday) = self
@@ -342,7 +341,7 @@ impl ScanCoordinator {
         };
 
         let monitor_state = MonitoringState::new();
-        monitor_state.initialize(conn, account.id).map_err(ScanError::Fatal)?;
+        monitor_state.initialize(conn, account.id).map_err(local_error)?;
 
         let transaction_monitor =
             TransactionMonitor::new(monitor_state, self.required_confirmations, self.webhook_config.clone());
@@ -537,7 +536,7 @@ impl ScanCoordinator {
                     let has_pending_outbound = target
                         .transaction_monitor
                         .refresh_pending_outbound(&self.pool, target.account.id)
-                        .map_err(ScanError::Fatal)?;
+                        .map_err(local_error)?;
                     let events = match db_handler
                         .process_blocks(
                             shared_blocks.clone(),
@@ -1031,7 +1030,7 @@ impl ScanCoordinator {
                     );
                     continue;
                 },
-                Err(e) => return Err(ScanError::Fatal(e)),
+                Err(e) => return Err(local_error(e)),
             };
 
             wallet_events.extend(monitor_res.wallet_events.clone());
@@ -1553,7 +1552,7 @@ impl ScanCoordinator {
                 let has_pending_outbound = target
                     .transaction_monitor
                     .refresh_pending_outbound(&self.pool, target.account.id)
-                    .map_err(ScanError::Fatal)?;
+                    .map_err(local_error)?;
                 let events = db_handler
                     .process_blocks(
                         shared_blocks.clone(),
@@ -1967,6 +1966,23 @@ pub(crate) fn scanner_error(e: WalletError) -> ScanError {
     match e {
         WalletError::ScanningError(ScanningError::InvalidBlockData(msg)) => ScanError::InvalidNodeData(msg),
         e => ScanError::Intermittent(e.to_string()),
+    }
+}
+
+/// Maps a local failure: a database error stays `DbError`, so that a briefly busy database is retried; anything else
+/// is `Fatal`.
+pub(crate) fn local_error(e: anyhow::Error) -> ScanError {
+    let e = match e.downcast::<WalletDbError>() {
+        Ok(e) => return ScanError::DbError(e),
+        Err(e) => e,
+    };
+    let e = match e.downcast::<rusqlite::Error>() {
+        Ok(e) => return ScanError::DbError(e.into()),
+        Err(e) => e,
+    };
+    match e.downcast::<r2d2::Error>() {
+        Ok(e) => ScanError::DbError(e.into()),
+        Err(e) => ScanError::Fatal(e),
     }
 }
 
@@ -4288,6 +4304,32 @@ mod tests {
         let err = full_scan(&setup).await.expect_err("no tip blocks table");
         assert!(matches!(err, ScanError::DbError(_) | ScanError::Fatal(_)), "{err:?}");
         assert!(!err.is_retryable(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_database_busy_at_the_start_of_a_scan_is_retryable() {
+        let setup = setup(1480, 1500).await;
+        let lock = setup.pool.get().expect("conn");
+        lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+        let err = full_scan(&setup).await.expect_err("the database is busy");
+        assert!(matches!(err, ScanError::DbError(_)), "{err:?}");
+        assert!(err.is_retryable(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_database_busy_during_the_received_memo_check_is_retryable() {
+        let setup = setup(1480, 1500).await;
+        let account = account(&setup.pool);
+        let key_manager = account.get_key_manager("password").expect("key manager");
+        let lock = setup.pool.get().expect("conn");
+        lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+        let mut conn = setup.pool.get().expect("conn");
+        let err =
+            super::super::dh_memo_migration::strip_received_memo_claims(&mut conn, account.id, &key_manager, None)
+                .expect_err("the database is busy");
+        let err = local_error(err);
+        assert!(matches!(err, ScanError::DbError(_)), "{err:?}");
+        assert!(err.is_retryable(), "{err:?}");
     }
 
     fn failures(events: &[ProcessingEvent]) -> Vec<(i64, u64, String, bool)> {

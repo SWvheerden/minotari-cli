@@ -330,6 +330,17 @@ mod tests {
         assert!(crate::ScanError::DbError(err).is_retryable());
     }
 
+    #[test]
+    fn a_file_that_is_not_a_database_is_not_a_transient_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("garbage.db");
+        std::fs::write(&path, vec![0xA5; 4096]).expect("write");
+
+        let err = init_db(path).expect_err("not a database");
+        assert!(!err.is_transient(), "{err:?}");
+        assert!(!crate::ScanError::DbError(err).is_retryable());
+    }
+
     /// A wallet output as the scan stores it, serialized.
     fn wallet_output_json(value: u64, hash: FixedHash, features: OutputFeatures) -> String {
         let output = WalletOutput::new_from_parts(
