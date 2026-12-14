@@ -99,7 +99,7 @@ pub struct GrpcBlockchainScanner<KM> {
     /// Connection timeout
     timeout: Duration,
     /// Each key manager used for the keys, with the id its outputs are tagged with
-    pub key_managers: Vec<(i64, KM)>,
+    key_managers: Vec<(i64, KM)>,
     current_in_progress: InProgressScan,
     number_processing_threads: usize,
 }
