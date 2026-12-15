@@ -113,8 +113,9 @@ pub use completed_transactions::{
     get_scan_rejected_pending_tx_ids_from_height, keep_rejected_after_reorg, mark_completed_transaction_as_broadcasted,
     mark_completed_transaction_as_confirmed, mark_completed_transaction_as_mined_unconfirmed,
     mark_completed_transaction_as_rejected, mark_completed_transaction_as_rejected_in_block,
-    record_failed_broadcast_attempt, record_last_broadcast_error, reset_mined_completed_transactions_from_height,
-    revert_completed_transaction_to_completed, update_completed_transaction_status,
+    record_failed_broadcast_attempt, record_last_broadcast_error, reset_mined_completed_transaction_to_broadcast,
+    reset_mined_completed_transactions_from_height, revert_completed_transaction_to_completed,
+    update_completed_transaction_status,
 };
 
 mod events;
@@ -269,6 +270,7 @@ fn connect_and_migrate(path: &PathBuf) -> WalletDbResult<SqlitePool> {
 
     debug!("Applying migrations");
     MIGRATIONS.to_latest(&mut conn)?;
+    crate::scan::check_mined_sends(&mut conn)?;
 
     Ok(pool)
 }

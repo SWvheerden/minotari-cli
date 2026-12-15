@@ -8,10 +8,12 @@
 //! - Tracking confirmation progress
 //! - Updating transaction display status for UI
 //!
-//! The monitor does not detect that a transaction was mined: the wallet's own
-//! block scan does that (see `BlockProcessor::match_sends`), so the node is
-//! never asked twice. The scan coordinator runs the monitor once a scan pass
-//! is caught up or has reached its block limit.
+//! The monitor never marks a transaction mined: only the wallet's own block
+//! scan does that, when it sees the send's inputs spent and its change output
+//! in one block (see `BlockProcessor::match_sends`). The node is asked only
+//! whether a broadcast transaction is still in its mempool; its report that a
+//! transaction was mined changes nothing. The scan coordinator runs the monitor
+//! once a scan pass is caught up or has reached its block limit.
 //!
 //! # Transaction States
 //!
@@ -80,7 +82,6 @@ use tari_transaction_components::rpc::models::{TxLocation, TxQueryResponse, TxSu
 use crate::db::{
     self, CompletedTransaction, CompletedTransactionStatus, SqlitePool, get_pending_completed_transactions,
     mark_completed_transaction_as_broadcasted, mark_completed_transaction_as_confirmed,
-    mark_completed_transaction_as_mined_unconfirmed,
 };
 use crate::http::{HttpError, WalletHttpClient};
 use crate::log::sanitize_node_text;
@@ -388,8 +389,9 @@ impl TransactionMonitor {
     ///    - Moves `MinedUnconfirmed` transactions to `MinedConfirmed` at depth (DB only)
     ///    - Rebroadcasts `Completed` transactions
     ///    - Asks the node whether each `Broadcast` transaction is still in its
-    ///      mempool, and rebroadcasts it if the node no longer has it. A
-    ///      transaction the node reports as mined is left to the block scan.
+    ///      mempool, and rebroadcasts it if the node no longer has it. The
+    ///      node is never trusted to say a transaction was mined: only the
+    ///      block scan marks it mined.
     ///
     /// When nothing is pending, no request is made to the node.
     ///
@@ -611,12 +613,11 @@ impl TransactionMonitor {
     /// - Not stored (dropped from the mempool, or never seen): rebroadcast it, or
     ///   retry it less often once the node has not accepted it
     ///   [`MAX_BROADCAST_ATTEMPTS`] times in a row (stalled).
-    /// - Mined at or below `scanned_height`: the scan has already passed that
-    ///   block without recognising the send (for example a send made before
-    ///   the scan could match sends), so it never will. It is marked mined at
-    ///   the height and block the node reports.
-    /// - Mined above `scanned_height`, or without a height and block hash:
-    ///   ignored. The block scan marks it mined when it scans that block.
+    /// - Mined: nothing changes and nothing is rebroadcast. Only the wallet's
+    ///   scan marks a send mined, when it sees the send's inputs spent and its
+    ///   change in one block; the node's report is only logged. A send the node
+    ///   keeps reporting mined is never stalled, so only a forced abandon gives
+    ///   it up.
     ///
     /// A transaction that cannot be decoded is logged and skipped.
     async fn check_broadcast_in_mempool(
@@ -643,68 +644,19 @@ impl TransactionMonitor {
             };
             match response.location {
                 TxLocation::InMempool => {},
-                TxLocation::Mined => {
-                    let (Some(mined_height), Some(mined_block_hash)) =
-                        (response.mined_height, response.mined_header_hash)
-                    else {
-                        continue;
-                    };
-                    if mined_height > scanned_height {
-                        continue;
-                    }
-                    let Ok(mined_block_hash) = FixedHash::try_from(mined_block_hash) else {
-                        warn!(
-                            target: "audit",
-                            "Node reported a malformed block hash for a mined transaction; leaving it to the scan"
-                        );
-                        continue;
-                    };
-                    // The wallet recorded the block it scanned at that height (unless
-                    // it has been pruned since): the node's block must be the same one.
-                    let mut conn = Self::get_connection(db_pool)?;
-                    if let Some(scanned_hash) =
-                        db::get_scanned_tip_block_hash_at_height(&conn, account_id, mined_height)?
-                        && scanned_hash != mined_block_hash.to_vec()
-                    {
-                        warn!(
-                            target: "audit",
-                            height = mined_height;
-                            "Node reports the transaction mined in a block the wallet did not scan; leaving it to the scan"
-                        );
-                        continue;
-                    }
-                    info!(
+                // Only the wallet's scan marks a send mined: the node's word is not proof
+                TxLocation::Mined => match response.mined_height {
+                    Some(height) if height <= scanned_height => warn!(
                         target: "audit",
-                        height = mined_height;
-                        "Transaction mined in a block the scan has already passed (unconfirmed)"
-                    );
-                    trace!(
+                        reported_height = height,
+                        scanned_height = scanned_height;
+                        "Node reports a broadcast transaction mined in a block the scan passed without seeing it; \
+                         leaving it broadcast"
+                    ),
+                    _ => info!(
                         target: "audit",
-                        id = tx.id.to_string().as_str();
-                        "Transaction mined in a block the scan has already passed (unconfirmed)"
-                    );
-                    let event = WalletEvent {
-                        id: 0,
-                        account_id,
-                        event_type: WalletEventType::TransactionUnconfirmed {
-                            tx_id: tx.id,
-                            mined_height,
-                            confirmations: 0,
-                        },
-                        description: format!("Transaction {} mined at height {}", tx.id, mined_height),
-                    };
-                    // The status and its event go in together.
-                    let db_tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    #[allow(clippy::cast_possible_wrap)]
-                    mark_completed_transaction_as_mined_unconfirmed(
-                        &db_tx,
-                        tx.id,
-                        mined_height as i64,
-                        mined_block_hash.as_slice(),
-                    )?;
-                    self.persist_event(&db_tx, account_id, &event)?;
-                    db_tx.commit()?;
-                    result.wallet_events.push(event);
+                        "Node reports a broadcast transaction mined; leaving it to the scan"
+                    ),
                 },
                 TxLocation::NotStored | TxLocation::None => {
                     info!(target: "audit", "Broadcast transaction is not in the mempool");
@@ -1569,7 +1521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_transaction_mined_in_a_block_the_scan_already_passed_is_marked_mined() {
+    async fn a_transaction_the_node_reports_mined_in_a_block_the_scan_already_passed_stays_broadcast() {
         let fixture = send_fixture("mined_below.db", 1);
         let server = node_reporting_mined_at(100).await;
         expect_submissions(&server, 0).await;
@@ -1580,16 +1532,10 @@ mod tests {
             .expect("monitor");
 
         let completed = completed(&fixture);
-        assert_eq!(completed.status, CompletedTransactionStatus::MinedUnconfirmed);
-        assert_eq!(completed.mined_height, Some(100));
-        assert_eq!(completed.mined_block_hash, Some(vec![8u8; 32]));
-        assert!(result.wallet_events.iter().any(|e| matches!(
-            e.event_type,
-            WalletEventType::TransactionUnconfirmed { tx_id, mined_height: 100, confirmations: 0 } if tx_id == fixture.tx_id
-        )));
-        let conn = fixture.pool.get().expect("conn");
-        let stored = db::get_events_by_account_id(&conn, fixture.account_id, 10, 0).expect("events");
-        assert!(stored.iter().any(|e| e.event_type == "TransactionUnconfirmed"));
+        assert_eq!(completed.status, CompletedTransactionStatus::Broadcast);
+        assert_eq!(completed.mined_height, None);
+        assert_eq!(completed.mined_block_hash, None);
+        assert!(result.wallet_events.is_empty());
     }
 
     #[tokio::test]
@@ -1899,7 +1845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mined_report_matching_the_scanned_block_is_accepted() {
+    async fn a_mined_report_matching_the_scanned_block_leaves_the_transaction_broadcast() {
         let fixture = send_fixture("mined_matching_tip.db", 1);
         record_scanned_block(&fixture, 100, [8u8; 32]);
         let server = node_reporting_mined_at(100).await;
@@ -1909,7 +1855,166 @@ mod tests {
             .await
             .expect("monitor");
 
-        assert_eq!(completed(&fixture).status, CompletedTransactionStatus::MinedUnconfirmed);
+        assert_eq!(completed(&fixture).status, CompletedTransactionStatus::Broadcast);
+    }
+
+    /// The account's stored event types and how many webhooks are queued.
+    fn stored_events_and_webhooks(fixture: &SendFixture) -> (Vec<String>, i64) {
+        let conn = fixture.pool.get().expect("conn");
+        let events = db::get_events_by_account_id(&conn, fixture.account_id, 100, 0)
+            .expect("events")
+            .into_iter()
+            .map(|e| e.event_type)
+            .collect();
+        let webhooks = conn
+            .query_row("SELECT COUNT(*) FROM webhook_queue", [], |row| row.get(0))
+            .expect("webhooks");
+        (events, webhooks)
+    }
+
+    #[tokio::test]
+    async fn a_node_reporting_a_send_mined_at_a_pruned_height_does_not_mark_it_mined() {
+        let fixture = send_fixture("mined_pruned.db", 1);
+        // No scanned-tip row at height 1: pruned, or before the birthday.
+        let server = node_reporting_mined_at(1).await;
+        expect_submissions(&server, 0).await;
+        let state = MonitoringState::new();
+        state
+            .initialize(&fixture.pool.get().expect("conn"), fixture.account_id)
+            .expect("initialize");
+        let monitor = TransactionMonitor::new(
+            state,
+            3,
+            Some(WebhookTriggerConfig {
+                url: "http://127.0.0.1:1/hook".to_string(),
+                send_only_event_types: None,
+            }),
+        );
+
+        for _ in 0..2 {
+            let result = monitor
+                .monitor_if_needed(&client(&server), &fixture.pool, fixture.account_id, 100)
+                .await
+                .expect("monitor");
+            assert!(result.wallet_events.is_empty());
+        }
+
+        let completed = completed(&fixture);
+        assert_eq!(completed.status, CompletedTransactionStatus::Broadcast);
+        assert_eq!(completed.mined_height, None);
+        let (events, webhooks) = stored_events_and_webhooks(&fixture);
+        assert!(
+            !events
+                .iter()
+                .any(|e| e == "TransactionUnconfirmed" || e == "TransactionConfirmed")
+        );
+        assert_eq!(webhooks, 0);
+    }
+
+    #[tokio::test]
+    async fn a_node_reporting_a_send_mined_in_a_scanned_block_does_not_mark_it_mined() {
+        let fixture = send_fixture("mined_scanned_deep.db", 1);
+        record_scanned_block(&fixture, 100, [8u8; 32]);
+        let server = node_reporting_mined_at(100).await;
+        expect_submissions(&server, 0).await;
+        let monitor = monitor_for(&fixture);
+
+        for _ in 0..2 {
+            let result = monitor
+                .monitor_if_needed(&client(&server), &fixture.pool, fixture.account_id, 103)
+                .await
+                .expect("monitor");
+            assert!(result.wallet_events.is_empty());
+        }
+
+        let completed = completed(&fixture);
+        assert_eq!(completed.status, CompletedTransactionStatus::Broadcast);
+        assert_eq!(completed.mined_height, None);
+        assert!(stored_events_and_webhooks(&fixture).0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_the_scan_saw_mined_is_confirmed_whatever_the_node_says() {
+        use crate::scan::block_processor::tests as scan;
+
+        let wallet = scan::test_wallet();
+        let (send, mined_block) = {
+            let conn = wallet.pool.get().expect("conn");
+            let send = scan::record_send(&wallet, &conn, 1, &[1, 2], Some(3));
+            conn.execute(
+                "UPDATE completed_transactions SET sent_output_hash = :hash",
+                named_params! { ":hash": hex::encode([9u8; 32]) },
+            )
+            .expect("sent output hash");
+            let mined_block = scan::block(100, vec![send.change.clone().unwrap()], send.input_hashes.clone());
+            let mut processor = scan::processor(&wallet, true);
+            scan::process(
+                &mut processor,
+                &conn,
+                wallet.account_id,
+                std::slice::from_ref(&mined_block),
+            );
+            assert_eq!(
+                scan::completed(&conn, send.tx_id).status,
+                CompletedTransactionStatus::MinedUnconfirmed
+            );
+            (send, mined_block)
+        };
+        let state = MonitoringState::new();
+        state
+            .initialize(&wallet.pool.get().expect("conn"), wallet.account_id)
+            .expect("initialize");
+        let monitor = TransactionMonitor::new(state, 3, None);
+
+        // A forged report at another height changes nothing.
+        let forging = node_reporting_mined_at(50).await;
+        expect_submissions(&forging, 0).await;
+        monitor
+            .monitor_if_needed(&client(&forging), &wallet.pool, wallet.account_id, 102)
+            .await
+            .expect("monitor");
+        let mined = scan::completed(&wallet.pool.get().expect("conn"), send.tx_id);
+        assert_eq!(mined.status, CompletedTransactionStatus::MinedUnconfirmed);
+        assert_eq!(mined.mined_height, Some(100));
+
+        let not_stored = node_reporting("NotStored").await;
+        expect_submissions(&not_stored, 0).await;
+        monitor
+            .monitor_if_needed(&client(&not_stored), &wallet.pool, wallet.account_id, 103)
+            .await
+            .expect("monitor");
+        let confirmed = scan::completed(&wallet.pool.get().expect("conn"), send.tx_id);
+        assert_eq!(confirmed.status, CompletedTransactionStatus::MinedConfirmed);
+        assert_eq!(confirmed.mined_height, Some(100));
+        assert_eq!(confirmed.mined_block_hash, Some(mined_block.block_hash.to_vec()));
+        assert!(confirmed.sent_payref.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_send_the_node_keeps_reporting_mined_can_only_be_abandoned_with_force() {
+        use crate::transactions::abandon::{AbandonSendError, abandon_send};
+
+        let fixture = send_fixture("mined_forever.db", 1);
+        let server = node_reporting_mined_at(1).await;
+        expect_submissions(&server, 0).await;
+        let monitor = monitor_for(&fixture);
+        for _ in 0..3 {
+            monitor
+                .monitor_if_needed(&client(&server), &fixture.pool, fixture.account_id, 100)
+                .await
+                .expect("monitor");
+        }
+        assert_eq!(completed(&fixture).broadcast_attempts, 1, "it never stalls");
+
+        let mut conn = fixture.pool.get().expect("conn");
+        assert!(matches!(
+            abandon_send(&mut conn, fixture.account_id, fixture.tx_id, false, false, None),
+            Err(AbandonSendError::NotStalled { .. })
+        ));
+        abandon_send(&mut conn, fixture.account_id, fixture.tx_id, true, false, None).expect("abandoned with force");
+        drop(conn);
+        assert_eq!(completed(&fixture).status, CompletedTransactionStatus::Rejected);
+        assert_eq!(input_state(&fixture), ("UNSPENT".to_string(), false));
     }
 
     #[tokio::test]

@@ -457,6 +457,27 @@ pub fn mark_completed_transaction_as_confirmed(
     Ok(())
 }
 
+/// Puts a `MinedUnconfirmed`/`MinedConfirmed` send back to `Broadcast` with its mined data cleared, so the scan and
+/// monitor settle it again. Returns whether a row changed.
+pub fn reset_mined_completed_transaction_to_broadcast(conn: &Connection, tx_id: TxId) -> WalletDbResult<bool> {
+    let changed = conn.execute(
+        r#"
+        UPDATE completed_transactions
+        SET status = :broadcast, mined_height = NULL, mined_block_hash = NULL, confirmation_height = NULL,
+            sent_payref = NULL, last_rejected_reason = NULL, broadcast_attempts = 0, updated_at = :now
+        WHERE id = :id AND status IN (:mined_unconfirmed, :mined_confirmed)
+        "#,
+        named_params! {
+            ":broadcast": CompletedTransactionStatus::Broadcast.to_string(),
+            ":mined_unconfirmed": CompletedTransactionStatus::MinedUnconfirmed.to_string(),
+            ":mined_confirmed": CompletedTransactionStatus::MinedConfirmed.to_string(),
+            ":now": Utc::now(),
+            ":id": tx_id.as_i64_wrapped()
+        },
+    )?;
+    Ok(changed > 0)
+}
+
 pub fn revert_completed_transaction_to_completed(conn: &Connection, tx_id: TxId) -> WalletDbResult<()> {
     warn!(
         target: "audit",

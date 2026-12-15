@@ -1431,7 +1431,7 @@ fn make_balance_change_for_output(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::cast_possible_wrap)]
     #![allow(clippy::indexing_slicing)]
 
@@ -1457,9 +1457,9 @@ mod tests {
     use tari_utilities::ByteArray;
     use tempfile::TempDir;
 
-    struct TestWallet {
-        pool: SqlitePool,
-        account_id: i64,
+    pub(crate) struct TestWallet {
+        pub(crate) pool: SqlitePool,
+        pub(crate) account_id: i64,
         view_key: PrivateKey,
         _dir: TempDir,
     }
@@ -1467,7 +1467,7 @@ mod tests {
     /// The id of the account [`test_wallet`] creates in its fresh database, which [`block`] tags outputs with.
     const ACCOUNT_ID: i64 = 1;
 
-    fn test_wallet() -> TestWallet {
+    pub(crate) fn test_wallet() -> TestWallet {
         let dir = tempfile::tempdir().expect("temp dir");
         let pool = init_db(dir.path().join("processor.db")).expect("init db");
         let conn = pool.get().expect("conn");
@@ -1484,7 +1484,7 @@ mod tests {
         }
     }
 
-    fn processor(wallet: &TestWallet, has_pending_outbound: bool) -> BlockProcessor {
+    pub(crate) fn processor(wallet: &TestWallet, has_pending_outbound: bool) -> BlockProcessor {
         let mut processor = BlockProcessor::new(vec![(wallet.account_id, wallet.view_key.clone())], 3);
         processor.set_has_pending_outbound(has_pending_outbound);
         processor
@@ -1520,7 +1520,7 @@ mod tests {
         )
     }
 
-    fn block(height: u64, wallet_outputs: Vec<WalletOutput>, inputs: Vec<FixedHash>) -> BlockScanResult {
+    pub(crate) fn block(height: u64, wallet_outputs: Vec<WalletOutput>, inputs: Vec<FixedHash>) -> BlockScanResult {
         BlockScanResult {
             height,
             #[allow(clippy::cast_possible_truncation)]
@@ -1574,17 +1574,17 @@ mod tests {
     }
 
     /// A broadcast send recorded the way `TransactionManager` records one.
-    struct TestSend {
-        request_id: String,
-        tx_id: TxId,
-        input_hashes: Vec<FixedHash>,
-        change: Option<WalletOutput>,
+    pub(crate) struct TestSend {
+        pub(crate) request_id: String,
+        pub(crate) tx_id: TxId,
+        pub(crate) input_hashes: Vec<FixedHash>,
+        pub(crate) change: Option<WalletOutput>,
     }
 
     /// Records a `Broadcast` send spending new wallet outputs `input_bytes`
     /// (locked to the send), with a pending displayed transaction and, when
     /// `change_byte` is given, an `UNCONFIRMED` change row.
-    fn record_send(
+    pub(crate) fn record_send(
         wallet: &TestWallet,
         conn: &Connection,
         id: u64,
@@ -1752,7 +1752,7 @@ mod tests {
         }
     }
 
-    fn completed(conn: &Connection, tx_id: TxId) -> db::CompletedTransaction {
+    pub(crate) fn completed(conn: &Connection, tx_id: TxId) -> db::CompletedTransaction {
         db::get_completed_transaction_by_id(conn, tx_id)
             .expect("query")
             .expect("completed transaction exists")
@@ -1768,7 +1768,7 @@ mod tests {
         .expect("change row")
     }
 
-    fn input_statuses(conn: &Connection, send: &TestSend) -> Vec<String> {
+    pub(crate) fn input_statuses(conn: &Connection, send: &TestSend) -> Vec<String> {
         let mut statuses = Vec::new();
         for input_hash in &send.input_hashes {
             statuses.push(output_row(conn, input_hash).1);
@@ -1776,7 +1776,7 @@ mod tests {
         statuses
     }
 
-    fn stored_event_types(conn: &Connection, account_id: i64) -> Vec<String> {
+    pub(crate) fn stored_event_types(conn: &Connection, account_id: i64) -> Vec<String> {
         db::get_events_by_account_id(conn, account_id, 100, 0)
             .expect("events")
             .into_iter()
@@ -1785,7 +1785,7 @@ mod tests {
     }
 
     /// Processes `blocks` as one batch, the way `ScanDbHandler` does.
-    fn process<E: EventSender>(
+    pub(crate) fn process<E: EventSender>(
         processor: &mut BlockProcessor<E>,
         conn: &Connection,
         account_id: i64,
