@@ -68,7 +68,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::db::SqliteConnectionManager;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use log::{info, trace, warn};
 use r2d2::PooledConnection;
@@ -345,7 +345,7 @@ impl TransactionMonitor {
     }
 
     fn get_connection(pool: &SqlitePool) -> Result<PooledConnection<SqliteConnectionManager>, anyhow::Error> {
-        pool.get().map_err(|e| anyhow!("Failed to get DB connection: {}", e))
+        pool.get().context("Failed to get DB connection")
     }
 
     fn persist_event(&self, conn: &Connection, account_id: i64, event: &WalletEvent) -> Result<()> {

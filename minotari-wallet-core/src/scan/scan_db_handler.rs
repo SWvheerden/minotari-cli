@@ -2,7 +2,10 @@ use crate::db::SqliteConnectionManager;
 use crate::{
     ScanError, WalletEvent,
     db::{SqlitePool, WalletDbError, is_other_block_scanned_at_height, prune_scanned_tip_blocks},
-    scan::{EventSender, block_processor::BlockProcessor},
+    scan::{
+        EventSender,
+        block_processor::{BlockProcessor, BlockProcessorError},
+    },
     webhooks::WebhookTriggerConfig,
 };
 use log::{debug, error};
@@ -105,12 +108,13 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
                     Some(last) => block.height == last || block.height == last.saturating_add(1),
                 };
                 if !permitted {
-                    return Err(ScanError::DbError(WalletDbError::Unexpected(format!(
+                    // Not `Intermittent`, which the scan loop takes for a chain change under the scan
+                    return Err(ScanError::InvalidNodeData(format!(
                         "Base node returned a non-contiguous block batch for account {}: expected height {}, got {}",
                         target_account_id,
                         last_height.map_or(next_block_to_scan, |h| h.saturating_add(1)),
                         block.height
-                    ))));
+                    )));
                 }
                 // Every result at a height is the block the wallet already has there,
                 // or, for a repeat within the batch, the block of the previous result.
@@ -136,16 +140,14 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
 
                 processor
                     .process_block(&tx, block, target_account_id)
-                    .map_err(|e| WalletDbError::Unexpected(e.to_string()))?;
+                    .map_err(processor_error)?;
             }
 
             // Match the wallet's sends in the last block of the batch. The node
             // sends blocks whole (see above), so that block is complete; still,
             // defensively, a mismatch there does not reject a send until the
             // scan has moved past the block.
-            processor
-                .match_sends(&tx, false)
-                .map_err(|e| WalletDbError::Unexpected(e.to_string()))?;
+            processor.match_sends(&tx, false).map_err(processor_error)?;
 
             // Blocks below the last one of this batch have been moved past, so
             // they are complete: decide the sends whose inputs were spent there
@@ -153,7 +155,7 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
             if let Some(last) = last_height {
                 processor
                     .settle_sends_in_passed_blocks(&tx, target_account_id, last)
-                    .map_err(|e| WalletDbError::Unexpected(e.to_string()))?;
+                    .map_err(processor_error)?;
             }
 
             processor.warn_unmatched_inputs();
@@ -196,6 +198,14 @@ impl<E: EventSender + Clone + Send + 'static> ScanDbHandler<E> {
     }
 }
 
+/// Maps a block processor failure, keeping a database error as it is so that a briefly busy database is retried.
+fn processor_error(e: BlockProcessorError) -> ScanError {
+    match e {
+        BlockProcessorError::DbError(e) => ScanError::DbError(e),
+        e => ScanError::DbError(WalletDbError::Unexpected(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +245,21 @@ mod tests {
         (ScanDbHandler::new(pool, processor), account.id, dir)
     }
 
+    #[test]
+    fn a_database_error_in_block_processing_keeps_its_type() {
+        let busy = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None);
+        let err = processor_error(BlockProcessorError::DbError(busy.into()));
+        assert!(matches!(err, ScanError::DbError(WalletDbError::Rusqlite(_))), "{err:?}");
+        assert!(err.is_retryable());
+
+        let err = processor_error(BlockProcessorError::WalletEvent(anyhow::anyhow!("no event")));
+        assert!(
+            matches!(err, ScanError::DbError(WalletDbError::Unexpected(_))),
+            "{err:?}"
+        );
+        assert!(!err.is_retryable());
+    }
+
     #[tokio::test]
     async fn a_batch_that_skips_ahead_is_refused() {
         // `block.height` is treated as the chain tip: it drives confirmation depth and
@@ -249,8 +274,8 @@ mod tests {
             .await
             .expect_err("a height gap must abort the batch");
         assert!(
-            err.to_string().contains("non-contiguous"),
-            "the error should name the cause, got: {err}"
+            matches!(&err, ScanError::InvalidNodeData(msg) if msg.contains("non-contiguous")),
+            "the error should name the cause, got: {err:?}"
         );
     }
 
@@ -263,7 +288,10 @@ mod tests {
             .process_blocks(blocks, account_id, false, None, 100)
             .await
             .expect_err("a batch starting past the resume height must abort");
-        assert!(err.to_string().contains("non-contiguous"), "got: {err}");
+        assert!(
+            matches!(&err, ScanError::InvalidNodeData(msg) if msg.contains("non-contiguous")),
+            "got: {err:?}"
+        );
     }
 
     fn tip_count(handler: &ScanDbHandler<NoopEventSender>, account_id: i64) -> i64 {

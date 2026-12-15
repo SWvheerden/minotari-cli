@@ -1,10 +1,13 @@
 use crate::{
-    db::{self, get_active_outputs_from_height},
+    db::{self, WalletDbError, get_active_outputs_from_height},
     models::{PendingTransactionStatus, WalletEvent, WalletEventType},
+    scan::{
+        ScanError,
+        coordinator::{local_error, scanner_error},
+    },
     transactions::DisplayedTransaction,
     webhooks::{WebhookTriggerConfig, utils::trigger_webhook_with_balance},
 };
-use anyhow::anyhow;
 use log::{debug, info, warn};
 use minotari_scanning::{HttpBlockchainScanner, scanning::BlockchainScanner};
 use rusqlite::Connection;
@@ -31,12 +34,14 @@ pub struct ReorgInformation {
     pub invalidated_burn_proof_files: Vec<(String, Vec<u8>)>,
 }
 
+/// Compares the account's stored tip blocks with the node's chain and rolls back any that were reorged out. A failed or
+/// malformed answer from the node is a retryable [`ScanError`].
 pub async fn handle_reorgs(
     scanner: &mut HttpBlockchainScanner<KeyManager>,
     conn: &mut Connection,
     account_id: i64,
     webhook_config: Option<WebhookTriggerConfig>,
-) -> Result<ReorgResult, anyhow::Error> {
+) -> Result<ReorgResult, ScanError> {
     let last_blocks = db::get_scanned_tip_blocks_by_account(conn, account_id)?;
 
     if last_blocks.is_empty() {
@@ -52,15 +57,14 @@ pub async fn handle_reorgs(
         let chain_block = scanner
             .get_header_by_height(block.height)
             .await
-            .map_err(|e| anyhow!("Failed to get header by height: {}", e))?;
+            .map_err(scanner_error)?;
 
         if let Some(chain_block) = chain_block {
             if chain_block.hash == block.hash {
                 // Found the fork point. All blocks after this height are reorged.
-                reorg_start_height = block
-                    .height
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("Block height {} has no next block height", block.height))?;
+                reorg_start_height = block.height.checked_add(1).ok_or_else(|| {
+                    ScanError::InvalidNodeData(format!("Block height {} has no next block height", block.height))
+                })?;
                 break;
             } else {
                 // This block is reorged.
@@ -85,9 +89,12 @@ pub async fn handle_reorgs(
         // surfacing as "database is locked" and aborting the reorg recovery halfway
         // through the scan loop. Taking the write lock up front makes the rollback
         // wait for its turn instead.
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let reorg_info = rollback_from_height(&tx, account_id, reorg_start_height, webhook_config)?;
-        tx.commit()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(WalletDbError::from)?;
+        let reorg_info =
+            rollback_from_height(&tx, account_id, reorg_start_height, webhook_config).map_err(local_error)?;
+        tx.commit().map_err(WalletDbError::from)?;
         Ok(ReorgResult {
             resume_height: reorg_start_height,
             reorg_information: Some(reorg_info),
@@ -97,7 +104,7 @@ pub async fn handle_reorgs(
         let tip_height = last_blocks.first().expect("is already checked").height;
         let resume_height = tip_height
             .checked_add(1)
-            .ok_or_else(|| anyhow!("Block height {tip_height} has no next block height"))?;
+            .ok_or_else(|| ScanError::InvalidNodeData(format!("Block height {tip_height} has no next block height")))?;
         Ok(ReorgResult {
             resume_height,
             reorg_information: None,

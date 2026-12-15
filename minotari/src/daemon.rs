@@ -50,7 +50,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::anyhow;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use tokio::{signal, sync::broadcast, time::sleep};
 
 use tari_common::configuration::Network;
@@ -68,6 +68,10 @@ use crate::{
     },
 };
 use zeroize::Zeroizing;
+
+/// Longest the daemon waits before retrying a scan that keeps failing with a retryable error, unless the scan
+/// interval is longer.
+const MAX_SCAN_RETRY_BACKOFF: Duration = Duration::from_secs(300);
 
 /// How the daemon's REST API is exposed.
 ///
@@ -205,7 +209,9 @@ impl Daemon {
     /// Runs the daemon until a shutdown signal is received.
     ///
     /// This method starts all daemon components and blocks until Ctrl+C is pressed
-    /// or a fatal error occurs. It coordinates:
+    /// or a local fault stops the scanner. A failing or misbehaving base node does not
+    /// stop it: the scanner retries with a backoff while the other tasks keep running.
+    /// It coordinates:
     ///
     /// - Blockchain scanner loop (periodic scanning)
     /// - HTTP API server (wallet operations)
@@ -218,8 +224,9 @@ impl Daemon {
     ///
     /// # Errors
     ///
-    /// - `ScanError::Fatal` - Database connection failures, API binding errors, or task panics
-    /// - Scanner errors are handled internally with retry logic for intermittent failures
+    /// - `ScanError::Fatal` - Invalid configuration, API binding errors, or task panics
+    /// - `ScanError::DbError` - A database fault other than a briefly busy database
+    /// - Scan errors that [`ScanError::is_retryable`] accepts are retried and never returned
     pub async fn run(&self) -> Result<(), ScanError> {
         info!("Daemon started. Press Ctrl+C to stop.");
 
@@ -380,7 +387,7 @@ impl Daemon {
     /// # Returns
     ///
     /// - `Ok(())` - Scan completed successfully and sleep finished
-    /// - `Err(ScanError)` - Scan failed with a fatal or intermittent error
+    /// - `Err(ScanError)` - Scan failed, without sleeping; the scan loop logs it and decides whether to retry
     async fn scan_and_sleep(&self) -> Result<(), ScanError> {
         info!("Starting wallet scan...");
         let mut scanner = scan::Scanner::new(
@@ -404,7 +411,7 @@ impl Daemon {
                 info!(event_count = events.len(); "Scan completed successfully");
             },
             Err(e) => {
-                error!(error:% = e; "Scan failed");
+                debug!(error:% = e; "Scan failed");
                 return Err(e);
             },
         }
@@ -413,15 +420,14 @@ impl Daemon {
         Ok(())
     }
 
-    /// Main scanning loop that runs until shutdown or fatal error.
+    /// Main scanning loop that runs until shutdown or a local fault.
     ///
     /// This loop continuously calls `scan_and_sleep()` while listening for shutdown signals.
-    /// It distinguishes between error types:
-    ///
-    /// - **Fatal errors**: Immediately propagate and trigger shutdown
-    /// - **Intermittent errors**: Log and retry after the scan interval
-    /// - **Invalid node data**: Log loudly and retry after the scan interval
-    /// - **Timeout errors**: Log retry count and continue after interval
+    /// An error that [`ScanError::is_retryable`] accepts (the base node failed or sent data the
+    /// wallet refused, or the database was briefly busy) is logged and the scan retried, after
+    /// the scan interval doubled for every failure in a row up to [`MAX_SCAN_RETRY_BACKOFF`]
+    /// (or the scan interval, if longer). A successful scan resets the backoff. Any other error
+    /// is returned.
     ///
     /// # Parameters
     ///
@@ -430,8 +436,9 @@ impl Daemon {
     /// # Returns
     ///
     /// - `Ok(())` - Shutdown signal received, exiting gracefully
-    /// - `Err(ScanError::Fatal)` - Fatal error occurred, daemon should stop
+    /// - `Err(ScanError)` - A local fault occurred, daemon should stop
     async fn scan_and_sleep_loop(&self, mut shutdown_rx: broadcast::Receiver<()>) -> Result<(), ScanError> {
+        let mut consecutive_failures = 0;
         loop {
             tokio::select! {
                 _ = shutdown_rx.recv() => {
@@ -439,39 +446,10 @@ impl Daemon {
                     break;
                 }
                 res = self.scan_and_sleep() => {
-                    if let Err(e) = res {
-                        match &e {
-                            ScanError::Fatal(_) => {
-                                error!(error:% = e; "A fatal error occurred during the scan cycle");
-                                return Err(e);
-                            },
-                            ScanError::Intermittent(err_msg) => {
-                                warn!(error:% = err_msg; "An intermittent error occurred during the scan cycle");
-                                if self.wait_for_next_cycle(&mut shutdown_rx).await {
-                                    return Ok(());
-                                }
-                            },
-                            ScanError::InvalidNodeData(err_msg) => {
-                                error!(
-                                    error:% = err_msg,
-                                    base_url:% = crate::log::node_url_for_log(&self.base_url);
-                                    "The base node sent invalid block data; scanning cannot advance until it serves valid data or the wallet is pointed at another node"
-                                );
-                                if self.wait_for_next_cycle(&mut shutdown_rx).await {
-                                    return Ok(());
-                                }
-                            },
-                            ScanError::DbError(err_msg) => {
-                                error!(error:% = err_msg; "A DB error occurred during the scan cycle");
-                                return Err(e);
-                            },
-                            ScanError::Timeout(retries) => {
-                                warn!(retries = retries; "Scan timed out, will retry after interval");
-                                if self.wait_for_next_cycle(&mut shutdown_rx).await {
-                                    return Ok(());
-                                }
-                            },
-                        }
+                    if let Some(retry_in) = self.after_scan(res, &mut consecutive_failures)?
+                        && self.wait_for_next_cycle(&mut shutdown_rx, retry_in).await
+                    {
+                        return Ok(());
                     }
                 }
             }
@@ -479,10 +457,50 @@ impl Daemon {
         Ok(())
     }
 
-    /// Sleeps for `scan_interval`, but returns `true` immediately if a shutdown signal arrives first.
-    async fn wait_for_next_cycle(&self, shutdown_rx: &mut broadcast::Receiver<()>) -> bool {
+    /// Accounts for the result of a scan cycle: `None` after a successful one, which resets
+    /// `consecutive_failures`; after a retryable error, logs it and returns how long to wait
+    /// before retrying; returns any other error.
+    fn after_scan(
+        &self,
+        result: Result<(), ScanError>,
+        consecutive_failures: &mut u32,
+    ) -> Result<Option<Duration>, ScanError> {
+        let Err(e) = result else {
+            *consecutive_failures = 0;
+            return Ok(None);
+        };
+        if !e.is_retryable() {
+            error!(error:% = e; "A fatal error occurred during the scan cycle");
+            return Err(e);
+        }
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        let backoff = self
+            .scan_interval
+            .saturating_mul(2u32.saturating_pow(consecutive_failures.saturating_sub(1)));
+        let retry_in = backoff.min(self.scan_interval.max(MAX_SCAN_RETRY_BACKOFF));
+        if let ScanError::InvalidNodeData(err_msg) = &e {
+            error!(
+                error:% = err_msg,
+                base_url:% = crate::log::node_url_for_log(&self.base_url),
+                consecutive_failures = *consecutive_failures,
+                retry_in:? = retry_in;
+                "The base node sent invalid block data; scanning cannot advance until it serves valid data or the wallet is pointed at another node"
+            );
+        } else {
+            warn!(
+                error:% = e,
+                consecutive_failures = *consecutive_failures,
+                retry_in:? = retry_in;
+                "The scan cycle failed; retrying"
+            );
+        }
+        Ok(Some(retry_in))
+    }
+
+    /// Sleeps for `delay`, but returns `true` immediately if a shutdown signal arrives first.
+    async fn wait_for_next_cycle(&self, shutdown_rx: &mut broadcast::Receiver<()>, delay: Duration) -> bool {
         tokio::select! {
-            _ = sleep(self.scan_interval) => false,
+            _ = sleep(delay) => false,
             _ = shutdown_rx.recv() => {
                 info!("Scanner task received shutdown signal. Exiting gracefully.");
                 true
@@ -493,13 +511,15 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     fn config(bind_address: &str) -> ApiServerConfig {
         ApiServerConfig {
             bind_address: bind_address.to_string(),
             port: 9000,
-            auth: ApiAuth::Required(crate::api::ApiToken::new("daemon-test-token-0123456789").unwrap()),
+            auth: ApiAuth::Required(crate::api::ApiToken::new(TOKEN).unwrap()),
         }
     }
 
@@ -544,13 +564,8 @@ mod tests {
         }
     }
 
-    /// A base node with a short chain whose blocks all carry an out-of-range mined timestamp.
-    /// Counts the block downloads it serves.
-    struct BadTimestampNode {
-        downloads: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    }
-
     const TIP: u64 = 5;
+    const TOKEN: &str = "daemon-test-token-0123456789";
 
     fn block_hash(height: u64) -> Vec<u8> {
         let mut hash = vec![0x5A; 32];
@@ -558,13 +573,33 @@ mod tests {
         hash
     }
 
-    impl wiremock::Respond for BadTimestampNode {
+    fn query_param(request: &wiremock::Request, name: &str) -> String {
+        request
+            .url
+            .query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.to_string())
+            .expect("query parameter")
+    }
+
+    type Requests = Arc<Mutex<Vec<String>>>;
+
+    /// A base node with a short chain whose blocks all carry an out-of-range mined timestamp. Header requests fail
+    /// with a 500 if `failing_headers`. Records the path of every request.
+    struct TestNode {
+        requests: Requests,
+        failing_headers: bool,
+    }
+
+    impl wiremock::Respond for TestNode {
         fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
             use tari_transaction_components::rpc::models::{
                 BlockUtxoInfo, SyncUtxosByBlockResponseV0, SyncUtxosByBlockResponseV1,
             };
+            let path = request.url.path();
+            self.requests.lock().expect("requests").push(path.to_string());
             let ok = wiremock::ResponseTemplate::new(200);
-            match request.url.path() {
+            match path {
                 "/get_tip_info" => ok.set_body_json(serde_json::json!({
                     "metadata": {
                         "best_block_height": TIP,
@@ -575,13 +610,12 @@ mod tests {
                     }
                 })),
                 "/get_height_at_time" => ok.set_body_json(0u64),
+                "/get_header_by_height" if self.failing_headers => wiremock::ResponseTemplate::new(500),
                 "/get_header_by_height" => {
-                    let height: u64 = request
-                        .url
-                        .query_pairs()
-                        .find(|(key, _)| key == "height")
-                        .and_then(|(_, value)| value.parse().ok())
-                        .expect("height");
+                    let height: u64 = query_param(request, "height").parse().expect("height");
+                    if height > TIP {
+                        return wiremock::ResponseTemplate::new(404);
+                    }
                     ok.set_body_json(serde_json::json!({
                         "height": height,
                         "hash": block_hash(height),
@@ -589,7 +623,6 @@ mod tests {
                     }))
                 },
                 "/sync_utxos_by_block" => {
-                    self.downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let blocks = (0..=TIP)
                         .map(|height| BlockUtxoInfo {
                             header_hash: block_hash(height),
@@ -610,62 +643,233 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn invalid_node_data_is_retried_without_stopping_the_scan_loop() {
-        use tari_common_types::seeds::cipher_seed::CipherSeed;
-        use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
-
-        let downloads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::any())
-            .respond_with(BadTimestampNode {
-                downloads: downloads.clone(),
-            })
-            .mount(&server)
-            .await;
-
-        let dir = tempfile::tempdir().unwrap();
-        let database_file = dir.path().join("daemon.db");
-        let pool = db::init_db(database_file.clone()).unwrap();
-        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
-        db::create_account(&pool.get().unwrap(), "default", &wallet, "password").unwrap();
-
-        let daemon = Daemon::new(
+    fn daemon(base_url: String, dir: &std::path::Path, port: u16) -> Daemon {
+        Daemon::new(
             Zeroizing::new("password".to_string()),
-            server.uri(),
-            database_file,
+            base_url,
+            dir.join("daemon.db"),
             100,
             10,
             0,
-            config("127.0.0.1"),
+            ApiServerConfig {
+                port,
+                ..config("127.0.0.1")
+            },
             Network::Esmeralda,
             3,
             None,
             None,
             None,
-            dir.path().join("burn_proofs"),
-        );
+            dir.join("burn_proofs"),
+        )
+    }
 
-        // One cycle must end in `InvalidNodeData`, so the loop below exercises that arm and not a
-        // download retried inside the scanner.
-        let result = daemon.scan_and_sleep().await;
-        assert!(matches!(result, Err(ScanError::InvalidNodeData(_))), "{result:?}");
-        let cycle_downloads = downloads.load(std::sync::atomic::Ordering::SeqCst);
+    /// A wallet with one account and its daemon, which scans every 0 s and serves its API on `port`.
+    struct Setup {
+        daemon: Daemon,
+        requests: Requests,
+        _server: wiremock::MockServer,
+        _dir: tempfile::TempDir,
+    }
 
+    async fn setup(failing_headers: bool, port: u16) -> Setup {
+        use tari_common_types::seeds::cipher_seed::CipherSeed;
+        use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+
+        let requests = Requests::default();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(TestNode {
+                requests: requests.clone(),
+                failing_headers,
+            })
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(server.uri(), dir.path(), port);
+        let pool = db::init_db(daemon.database_file.clone()).unwrap();
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+        db::create_account(&pool.get().unwrap(), "default", &wallet, "password").unwrap();
+        Setup {
+            daemon,
+            requests,
+            _server: server,
+            _dir: dir,
+        }
+    }
+
+    fn request_count(requests: &Requests, path: &str) -> usize {
+        requests.lock().expect("requests").iter().filter(|p| *p == path).count()
+    }
+
+    async fn wait_for_requests(requests: &Requests, path: &str, count: usize) {
+        while request_count(requests, path) < count {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Runs the scan loop until the node has had `count` requests for `path`, failing if the loop stops first.
+    async fn scan_until_requested(setup: &Setup, path: &str, count: usize) {
         let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
-        // Two loop cycles on top of the one above, so the loop must have retried after the first.
-        let two_loop_cycles = async {
-            while downloads.load(std::sync::atomic::Ordering::SeqCst) < cycle_downloads * 3 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             tokio::select! {
-                result = daemon.scan_and_sleep_loop(shutdown_rx) => panic!("the scan loop stopped: {result:?}"),
-                () = two_loop_cycles => {},
+                result = setup.daemon.scan_and_sleep_loop(shutdown_rx) => panic!("the scan loop stopped: {result:?}"),
+                () = wait_for_requests(&setup.requests, path, count) => {},
             }
         })
         .await
-        .expect("the scan loop retries the rejected block");
+        .expect("the scan loop keeps retrying");
+    }
+
+    #[tokio::test]
+    async fn invalid_node_data_is_retried_without_stopping_the_scan_loop() {
+        let setup = setup(false, 9000).await;
+
+        // One cycle must end in `InvalidNodeData`, so the loop below exercises that arm and not a
+        // download retried inside the scanner.
+        let result = setup.daemon.scan_and_sleep().await;
+        assert!(matches!(result, Err(ScanError::InvalidNodeData(_))), "{result:?}");
+        let cycle_downloads = request_count(&setup.requests, "/sync_utxos_by_block");
+
+        // Two loop cycles on top of the one above, so the loop must have retried after the first.
+        scan_until_requested(&setup, "/sync_utxos_by_block", cycle_downloads * 3).await;
+    }
+
+    #[tokio::test]
+    async fn a_failing_reorg_check_keeps_the_daemon_and_its_api_running() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let setup = setup(true, port).await;
+        let pool = db::init_db(setup.daemon.database_file.clone()).unwrap();
+        let conn = pool.get().unwrap();
+        let account = db::get_account_by_name(&conn, "default").unwrap().unwrap();
+        #[allow(clippy::cast_possible_wrap)]
+        db::insert_scanned_tip_block(&conn, account.id, TIP as i64, &block_hash(TIP)).unwrap();
+        drop(conn);
+
+        let api_answers = async {
+            // The reorg check reads a header three times before a cycle gives up
+            wait_for_requests(&setup.requests, "/get_header_by_height", 9).await;
+            reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{port}/version"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await
+                .expect("the API answers")
+                .status()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::select! {
+                result = setup.daemon.run() => panic!("the daemon stopped: {result:?}"),
+                status = api_answers => status,
+            }
+        })
+        .await
+        .expect("the daemon keeps retrying");
+        assert_eq!(status, reqwest::StatusCode::OK);
+    }
+
+    fn busy() -> ScanError {
+        ScanError::DbError(
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None).into(),
+        )
+    }
+
+    #[test]
+    fn retryable_failures_back_off_until_a_scan_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = daemon("http://127.0.0.1:1".to_string(), dir.path(), 9000);
+        daemon.scan_interval = Duration::from_secs(60);
+        let mut failures = 0;
+        let mut wait = |result: Result<(), ScanError>| {
+            daemon
+                .after_scan(result, &mut failures)
+                .expect("retryable")
+                .map(|wait| wait.as_secs())
+        };
+        let down = || Err(ScanError::Intermittent("down".to_string()));
+        assert_eq!(wait(down()), Some(60));
+        assert_eq!(wait(Err(ScanError::InvalidNodeData("bad".to_string()))), Some(120));
+        assert_eq!(wait(Err(ScanError::Timeout(3))), Some(240));
+        assert_eq!(wait(Err(busy())), Some(300));
+        assert_eq!(wait(down()), Some(300));
+        assert_eq!(wait(Ok(())), None);
+        assert_eq!(wait(down()), Some(60));
+
+        // A scan interval above the cap is never shortened
+        daemon.scan_interval = Duration::from_secs(600);
+        let mut failures = u32::MAX - 1;
+        for _ in 0..3 {
+            let wait = daemon.after_scan(down(), &mut failures).expect("retryable");
+            assert_eq!(wait, Some(Duration::from_secs(600)));
+        }
+    }
+
+    #[test]
+    fn a_local_fault_stops_the_scan_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon("http://127.0.0.1:1".to_string(), dir.path(), 9000);
+        let constraint =
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), None);
+        for error in [
+            ScanError::DbError(constraint.into()),
+            ScanError::Fatal(anyhow!("broken")),
+        ] {
+            let mut failures = 2;
+            assert!(daemon.after_scan(Err(error), &mut failures).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_during_a_retry_wait_stops_the_scan_loop_at_once() {
+        let mut setup = setup(false, 9000).await;
+        setup.daemon.scan_interval = Duration::from_secs(600);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let shutdown = async {
+            wait_for_requests(&setup.requests, "/sync_utxos_by_block", 1).await;
+            sleep(Duration::from_millis(500)).await;
+            shutdown_tx.send(()).unwrap();
+            std::time::Instant::now()
+        };
+        let (result, sent_at) = tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::join!(setup.daemon.scan_and_sleep_loop(shutdown_rx), shutdown)
+        })
+        .await
+        .expect("the wait ends at the shutdown");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(sent_at.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_busy_database_is_retried() {
+        let setup = setup(false, 9000).await;
+        let lock = rusqlite::Connection::open(&setup.daemon.database_file).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let result = setup.daemon.scan_and_sleep().await;
+        assert!(
+            matches!(&result, Err(e @ ScanError::DbError(_)) if e.is_retryable()),
+            "{result:?}"
+        );
+        // Each scan first opens a connection to the node, which asks for its tip
+        scan_until_requested(&setup, "/get_tip_info", 3).await;
+    }
+
+    #[tokio::test]
+    async fn a_local_database_fault_still_stops_the_scan_loop() {
+        let setup = setup(false, 9000).await;
+        rusqlite::Connection::open(&setup.daemon.database_file)
+            .unwrap()
+            .execute_batch("DROP TABLE scanned_tip_blocks")
+            .unwrap();
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let result = tokio::time::timeout(Duration::from_secs(120), setup.daemon.scan_and_sleep_loop(shutdown_rx))
+            .await
+            .expect("the scan loop stops");
+        assert!(matches!(&result, Err(e) if !e.is_retryable()), "{result:?}");
     }
 }

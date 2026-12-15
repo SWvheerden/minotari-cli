@@ -171,6 +171,15 @@ pub enum ScanStatusEvent {
         last_scanned_height: u64,
         tip_height: u64,
     },
+    /// Terminal: the scan stopped with an error, which the scan also returns. `error` is its text, and `retryable`
+    /// tells whether a later scan may succeed ([`ScanError::is_retryable`](crate::scan::ScanError::is_retryable)).
+    /// The next run resumes after `last_scanned_height`.
+    Failed {
+        account_id: i64,
+        last_scanned_height: u64,
+        error: String,
+        retryable: bool,
+    },
     FastSyncPhaseStarted {
         account_id: i64,
         phase: FastSyncPhase,

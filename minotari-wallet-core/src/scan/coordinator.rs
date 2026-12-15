@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     ScanStatusEvent,
     db::{self, AccountRow, SqlitePool, WalletDbError},
-    http::WalletHttpClient,
+    http::{HttpError, WalletHttpClient},
     models::{OutputStatus, WalletEvent},
     scan::{
         DisplayedTransactionsEvent, ReorgDetectedEvent, ScanError, ScanMode, ScanRetryConfig, TransactionsUpdatedEvent,
@@ -145,8 +145,24 @@ impl ScanCoordinator {
         self.deadline_passed() && targets.iter().any(|target| target.next_block_to_scan <= end_height)
     }
 
-    /// The main entry point for the multi-account scan.
+    /// The main entry point for the multi-account scan. A scan that fails sends
+    /// [`ScanStatusEvent::Failed`] for each account before it returns the error.
     pub async fn run(
+        &self,
+        accounts: Vec<AccountRow>,
+        password: &str,
+        mode: ScanMode,
+        scanning_offset: u64,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<(Vec<WalletEvent>, bool), ScanError> {
+        let account_ids: Vec<i64> = accounts.iter().map(|account| account.id).collect();
+        let result = self
+            .run_accounts(accounts, password, mode, scanning_offset, cancel_token)
+            .await;
+        self.report_failure(&account_ids, result).await
+    }
+
+    async fn run_accounts(
         &self,
         accounts: Vec<AccountRow>,
         password: &str,
@@ -212,10 +228,17 @@ impl ScanCoordinator {
         wallet_client: &WalletHttpClient,
     ) -> Result<u64, ScanError> {
         let timestamp = birthday_timestamp(account.birthday as u64, scanning_offset)?;
-        wallet_client
+        let height = wallet_client
             .get_height_at_time(timestamp)
             .await
-            .map_err(ScanError::Fatal)
+            .map_err(node_request_error)?;
+        // Heights are stored as SQLite integers
+        if i64::try_from(height).is_err() {
+            return Err(ScanError::InvalidNodeData(format!(
+                "Base node reported birthday height {height}, which is out of range"
+            )));
+        }
+        Ok(height)
     }
 
     /// Prepares a scan context for an account, or returns `None` if `cancel` fires first.
@@ -244,7 +267,7 @@ impl ScanCoordinator {
             &key_manager,
             self.webhook_config.clone(),
         )
-        .map_err(ScanError::Fatal)?
+        .map_err(local_error)?
         {
             // Reported at once, as the rollback is committed; the scan resumes above the highest tip left, unless the
             // reorg check below finds a fork under it and reports that too
@@ -265,8 +288,7 @@ impl ScanCoordinator {
                 return Ok(None);
             }
         }
-        let rescan =
-            reorg::reset_pending_rescan(conn, account.id, self.webhook_config.clone()).map_err(ScanError::Fatal)?;
+        let rescan = reorg::reset_pending_rescan(conn, account.id, self.webhook_config.clone()).map_err(local_error)?;
         let next_block = if let Some(info) = rescan {
             // No tips are left, so there is nothing for the reorg check to compare; the scan restarts at the birthday
             let Some(birthday) = self
@@ -285,7 +307,7 @@ impl ScanCoordinator {
             let Some(reorg_result) = reorg_result else {
                 return Ok(None);
             };
-            let reorg_result = reorg_result.map_err(ScanError::Fatal)?;
+            let reorg_result = reorg_result?;
 
             match reorg_result.reorg_information {
                 Some(info) => {
@@ -319,7 +341,7 @@ impl ScanCoordinator {
         };
 
         let monitor_state = MonitoringState::new();
-        monitor_state.initialize(conn, account.id).map_err(ScanError::Fatal)?;
+        monitor_state.initialize(conn, account.id).map_err(local_error)?;
 
         let transaction_monitor =
             TransactionMonitor::new(monitor_state, self.required_confirmations, self.webhook_config.clone());
@@ -514,7 +536,7 @@ impl ScanCoordinator {
                     let has_pending_outbound = target
                         .transaction_monitor
                         .refresh_pending_outbound(&self.pool, target.account.id)
-                        .map_err(ScanError::Fatal)?;
+                        .map_err(local_error)?;
                     let events = match db_handler
                         .process_blocks(
                             shared_blocks.clone(),
@@ -748,7 +770,7 @@ impl ScanCoordinator {
             let Some(res) = res else {
                 return Ok(rewound);
             };
-            let res = res.map_err(ScanError::Fatal)?;
+            let res = res?;
 
             if let Some(info) = res.reorg_information {
                 let resume_height = self
@@ -897,6 +919,42 @@ impl ScanCoordinator {
         Ok((Vec::new(), true))
     }
 
+    /// Sends [`ScanStatusEvent::Failed`] for every account if the scan failed, each at the last block stored for it (0
+    /// if that cannot be read at once: the scan may have failed for want of a connection), and passes the result on.
+    async fn report_failure(
+        &self,
+        account_ids: &[i64],
+        result: Result<(Vec<WalletEvent>, bool), ScanError>,
+    ) -> Result<(Vec<WalletEvent>, bool), ScanError> {
+        let Err(error) = &result else {
+            return result;
+        };
+        let heights: Vec<(i64, u64)> = {
+            let conn = self.pool.try_get();
+            account_ids
+                .iter()
+                .map(|account_id| {
+                    let tip = conn
+                        .as_ref()
+                        .and_then(|conn| db::get_latest_scanned_tip_block_by_account(conn, *account_id).ok())
+                        .flatten();
+                    (*account_id, tip.map_or(0, |block| block.height))
+                })
+                .collect()
+        };
+        for (account_id, last_scanned_height) in heights {
+            self.events
+                .send_always(ProcessingEvent::ScanStatus(ScanStatusEvent::Failed {
+                    account_id,
+                    last_scanned_height,
+                    error: error.to_string(),
+                    retryable: error.is_retryable(),
+                }))
+                .await;
+        }
+        result
+    }
+
     /// Runs the post-scan monitor if the scan pass stopped in a way that calls
     /// for it (see [`ScanStop::runs_post_scan`]), buffering its wallet events.
     async fn finish_pass(
@@ -928,7 +986,8 @@ impl ScanCoordinator {
     /// and account is still monitored, so the scan still reports `Completed` or
     /// pauses normally and a Continuous scan keeps running. Should a node error
     /// still reach this point, it is logged and the next account is monitored.
-    /// A database failure is [`ScanError::Fatal`].
+    /// A database failure is [`ScanError::DbError`] (retried if the database was only busy); any other local failure
+    /// is [`ScanError::Fatal`].
     ///
     /// When `caught_up`, it first settles outputs a reorg left `SpentUnconfirmed`
     /// (see [`Self::resolve_spent_unconfirmed`]): only then has the rescan re-read
@@ -972,7 +1031,7 @@ impl ScanCoordinator {
                     );
                     continue;
                 },
-                Err(e) => return Err(ScanError::Fatal(e)),
+                Err(e) => return Err(local_error(e)),
             };
 
             wallet_events.extend(monitor_res.wallet_events.clone());
@@ -1095,7 +1154,7 @@ impl ScanCoordinator {
         let mut all_events = Vec::new();
 
         // Get chain tip to compute fast_sync_target
-        let tip_response = self.client.get_tip_info().await.map_err(ScanError::Fatal)?;
+        let tip_response = self.client.get_tip_info().await.map_err(node_request_error)?;
         let tip_height = tip_response
             .metadata
             .as_ref()
@@ -1201,7 +1260,23 @@ impl ScanCoordinator {
     /// processing (outputs + inputs) using backfill mode (OR IGNORE for duplicates,
     /// SpentUnconfirmed status for new outputs). After scanning, resolves
     /// SpentUnconfirmed outputs by checking inputs and verifying against the base node.
+    /// A backfill that fails sends [`ScanStatusEvent::Failed`] for each account before it returns the error.
     pub async fn run_backfill(
+        &self,
+        accounts: Vec<AccountRow>,
+        password: &str,
+        backfill_to_height: u64,
+        scanning_offset: u64,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<(Vec<WalletEvent>, bool), ScanError> {
+        let account_ids: Vec<i64> = accounts.iter().map(|account| account.id).collect();
+        let result = self
+            .backfill_accounts(accounts, password, backfill_to_height, scanning_offset, cancel_token)
+            .await;
+        self.report_failure(&account_ids, result).await
+    }
+
+    async fn backfill_accounts(
         &self,
         accounts: Vec<AccountRow>,
         password: &str,
@@ -1478,7 +1553,7 @@ impl ScanCoordinator {
                 let has_pending_outbound = target
                     .transaction_monitor
                     .refresh_pending_outbound(&self.pool, target.account.id)
-                    .map_err(ScanError::Fatal)?;
+                    .map_err(local_error)?;
                 let events = db_handler
                     .process_blocks(
                         shared_blocks.clone(),
@@ -1888,10 +1963,39 @@ async fn unless_cancelled<T>(cancel: &Option<CancellationToken>, future: impl Fu
 
 /// Maps a block scanner error to a scan error. Bad block data from the node is reported as
 /// `InvalidNodeData` so the operator can tell it apart from connectivity trouble.
-fn scanner_error(e: WalletError) -> ScanError {
+pub(crate) fn scanner_error(e: WalletError) -> ScanError {
     match e {
         WalletError::ScanningError(ScanningError::InvalidBlockData(msg)) => ScanError::InvalidNodeData(msg),
         e => ScanError::Intermittent(e.to_string()),
+    }
+}
+
+/// Maps a local failure: a database error stays `DbError`, so that a briefly busy database is retried; anything else
+/// is `Fatal`.
+pub(crate) fn local_error(e: anyhow::Error) -> ScanError {
+    let e = match e.downcast::<WalletDbError>() {
+        Ok(e) => return ScanError::DbError(e),
+        Err(e) => e,
+    };
+    let e = match e.downcast::<rusqlite::Error>() {
+        Ok(e) => return ScanError::DbError(e.into()),
+        Err(e) => e,
+    };
+    match e.downcast::<r2d2::Error>() {
+        Ok(e) => ScanError::DbError(e.into()),
+        Err(e) => ScanError::Fatal(e),
+    }
+}
+
+/// Maps a failed [`WalletHttpClient`] request: an answer that does not parse is `InvalidNodeData`, any other failure
+/// `Intermittent`.
+fn node_request_error(e: anyhow::Error) -> ScanError {
+    match e.downcast_ref::<HttpError>() {
+        Some(HttpError::JsonError(_)) => ScanError::InvalidNodeData(e.to_string()),
+        Some(HttpError::RequestFailed(request_error)) if request_error.is_decode() => {
+            ScanError::InvalidNodeData(e.to_string())
+        },
+        _ => ScanError::Intermittent(e.to_string()),
     }
 }
 
@@ -1901,7 +2005,7 @@ fn scanner_error(e: WalletError) -> ScanError {
 fn next_block_height(height: u64) -> Result<u64, ScanError> {
     height
         .checked_add(1)
-        .ok_or_else(|| ScanError::Fatal(anyhow::anyhow!("Block height {height} has no next block height")))
+        .ok_or_else(|| ScanError::InvalidNodeData(format!("Block height {height} has no next block height")))
 }
 
 #[cfg(test)]
@@ -1965,7 +2069,10 @@ mod tests {
 
     #[test]
     fn next_block_height_at_max_is_error() {
-        assert!(matches!(next_block_height(u64::MAX), Err(ScanError::Fatal(_))));
+        assert!(matches!(
+            next_block_height(u64::MAX),
+            Err(ScanError::InvalidNodeData(_))
+        ));
     }
 
     #[test]
@@ -2018,7 +2125,9 @@ mod tests {
     /// header check that came before it saw the old block. The block at
     /// `bad_timestamp_at` has an out-of-range mined timestamp and the one at
     /// `bad_hash_at` a malformed hash. `late_birthday: Some((time, height))` puts the birthday of accounts born at or
-    /// after `time` at `height`.
+    /// after `time` at `height`. `birthday_body` replaces the birthday lookup's answer, `header_fault: Some((from,
+    /// fault))` spoils the answer for headers at or above `from`, `fail_tip` fails tip requests with a 500, and
+    /// `wrong_height_at: Some((height, reported))` reports the block at `height` as being at `reported`.
     struct MockChain {
         tip: u64,
         fork_from: Arc<AtomicU64>,
@@ -2026,7 +2135,7 @@ mod tests {
         download_delay: Duration,
         slow_tip: Arc<AtomicBool>,
         slow_headers: Arc<AtomicBool>,
-        fail_birthday: bool,
+        fail_birthday: Arc<AtomicBool>,
         slow_birthday: Arc<AtomicBool>,
         refork_from: Option<u64>,
         forks: AtomicU64,
@@ -2038,6 +2147,17 @@ mod tests {
         bad_timestamp_at: Option<u64>,
         bad_hash_at: Option<u64>,
         late_birthday: Option<(u64, u64)>,
+        birthday_body: Option<String>,
+        header_fault: Option<(u64, HeaderFault)>,
+        fail_tip: bool,
+        wrong_height_at: Option<(u64, u64)>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum HeaderFault {
+        ServerError,
+        Unparseable,
+        ShortHash,
     }
 
     type TipUtxos = (Vec<TransactionOutput>, Vec<Vec<u8>>);
@@ -2061,7 +2181,7 @@ mod tests {
                 download_delay: Duration::ZERO,
                 slow_tip: Arc::new(AtomicBool::new(false)),
                 slow_headers: Arc::new(AtomicBool::new(false)),
-                fail_birthday: false,
+                fail_birthday: Arc::default(),
                 slow_birthday: Arc::new(AtomicBool::new(false)),
                 refork_from: None,
                 forks: AtomicU64::new(0),
@@ -2071,6 +2191,10 @@ mod tests {
                 bad_timestamp_at: None,
                 bad_hash_at: None,
                 late_birthday: None,
+                birthday_body: None,
+                header_fault: None,
+                fail_tip: false,
+                wrong_height_at: None,
             }
         }
 
@@ -2091,7 +2215,11 @@ mod tests {
     impl Respond for MockChain {
         fn respond(&self, request: &Request) -> ResponseTemplate {
             match request.url.path() {
-                "/get_height_at_time" if self.fail_birthday => ResponseTemplate::new(400),
+                "/get_height_at_time" if self.fail_birthday.load(Ordering::SeqCst) => ResponseTemplate::new(400),
+                "/get_height_at_time" if self.birthday_body.is_some() => {
+                    ResponseTemplate::new(200).set_body_string(self.birthday_body.clone().expect("checked"))
+                },
+                "/get_tip_info" if self.fail_tip => ResponseTemplate::new(500),
                 "/get_height_at_time" => ResponseTemplate::new(200)
                     .set_body_json(match self.late_birthday {
                         Some((time, height)) if query_param(request, "time").parse::<u64>().expect("time") >= time => {
@@ -2132,10 +2260,19 @@ mod tests {
                     if height > self.tip {
                         return ResponseTemplate::new(404);
                     }
+                    let mut hash = self.hash(height);
+                    match self.header_fault {
+                        Some((from, HeaderFault::ServerError)) if height >= from => return ResponseTemplate::new(500),
+                        Some((from, HeaderFault::Unparseable)) if height >= from => {
+                            return ResponseTemplate::new(200).set_body_string("{\"height\": ");
+                        },
+                        Some((from, HeaderFault::ShortHash)) if height >= from => hash.truncate(31),
+                        _ => {},
+                    }
                     ResponseTemplate::new(200)
                         .set_body_json(serde_json::json!({
                             "height": height,
-                            "hash": self.hash(height),
+                            "hash": hash,
                             "timestamp": 1_700_000_000u64,
                         }))
                         .set_delay(hang_while(&self.slow_headers))
@@ -2171,7 +2308,10 @@ mod tests {
                             } else {
                                 self.hash(height)
                             },
-                            height,
+                            height: match self.wrong_height_at {
+                                Some((at, reported)) if at == height => reported,
+                                _ => height,
+                            },
                             outputs,
                             inputs,
                             mined_timestamp: if self.bad_timestamp_at == Some(height) {
@@ -3843,8 +3983,8 @@ mod tests {
 
     /// Runs a full scan that rolls back every stored block, with the birthday
     /// lookup failing, and checks the reorg is still reported.
-    async fn assert_reorg_reported_when_the_birthday_lookup_fails(mut chain: MockChain, reorg_check_interval: u64) {
-        chain.fail_birthday = true;
+    async fn assert_reorg_reported_when_the_birthday_lookup_fails(chain: MockChain, reorg_check_interval: u64) {
+        chain.fail_birthday.store(true, Ordering::SeqCst);
         assert_reorg_reported_when_no_resume_height_is_found(chain, 1480, reorg_check_interval).await;
     }
 
@@ -3975,6 +4115,278 @@ mod tests {
             .filter(|e| matches!(e, ProcessingEvent::ReorgDetected(_)))
             .count();
         assert_eq!(reorgs, MAX_REWINDS_WITHOUT_PROGRESS as usize + 2);
+    }
+
+    /// The account's stored tip blocks as (height, hash), read as `i64` so a wrapped height shows.
+    fn stored_tips(pool: &SqlitePool) -> Vec<(i64, Vec<u8>)> {
+        let conn = pool.get().expect("conn");
+        let mut stmt = conn
+            .prepare("SELECT height, hash FROM scanned_tip_blocks ORDER BY height")
+            .expect("prepare");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    fn row_count(pool: &SqlitePool, table: &str) -> i64 {
+        let conn = pool.get().expect("conn");
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            .expect("count")
+    }
+
+    async fn full_scan(setup: &Setup) -> Result<(Vec<WalletEvent>, bool), ScanError> {
+        setup
+            .coordinator
+            .run(vec![account(&setup.pool)], "password", ScanMode::Full, 0, None)
+            .await
+    }
+
+    /// Scans a wallet scanned to 1480 whose node spoils headers at or above `from` with `fault`, and returns the error.
+    async fn failed_reorg_check(fault: HeaderFault, from: u64, reorg_check_interval: u64) -> (Setup, ScanError) {
+        let mut chain = MockChain::new(1500);
+        chain.header_fault = Some((from, fault));
+        let setup = setup_chain(1480, chain, reorg_check_interval).await;
+        let err = full_scan(&setup).await.expect_err("the reorg check fails");
+        assert!(err.is_retryable(), "{err:?}");
+        (setup, err)
+    }
+
+    #[tokio::test]
+    async fn a_failed_reorg_check_at_startup_is_retryable_and_changes_nothing() {
+        for (fault, is_expected) in [
+            (
+                HeaderFault::ServerError,
+                (|e| matches!(e, ScanError::Intermittent(_))) as fn(&ScanError) -> bool,
+            ),
+            (HeaderFault::Unparseable, |e| matches!(e, ScanError::Intermittent(_))),
+            (HeaderFault::ShortHash, |e| matches!(e, ScanError::InvalidNodeData(_))),
+        ] {
+            let (setup, err) = failed_reorg_check(fault, 0, 1_000).await;
+            assert!(is_expected(&err), "{err:?}");
+            assert_eq!(
+                stored_tips(&setup.pool),
+                vec![(1, block_hash(1)), (1480, block_hash(1480))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_reorg_check_mid_pass_is_retryable_and_rolls_nothing_back() {
+        for (fault, is_expected) in [
+            (
+                HeaderFault::ServerError,
+                (|e| matches!(e, ScanError::Intermittent(_))) as fn(&ScanError) -> bool,
+            ),
+            (HeaderFault::Unparseable, |e| matches!(e, ScanError::Intermittent(_))),
+            (HeaderFault::ShortHash, |e| matches!(e, ScanError::InvalidNodeData(_))),
+        ] {
+            // The startup check reads the header at 1480; the one after the first page reads 1490
+            let (mut setup, err) = failed_reorg_check(fault, 1485, 10).await;
+            assert!(is_expected(&err), "{err:?}");
+            assert_eq!(max_tip_height(&setup.pool, setup.account_id), 1490);
+            assert!(
+                !drain(&mut setup.events)
+                    .iter()
+                    .any(|e| matches!(e, ProcessingEvent::ReorgDetected(_)))
+            );
+        }
+    }
+
+    /// A wallet without scanned blocks, so the scan starts at the birthday the node gives.
+    async fn fresh_wallet(chain: MockChain) -> Setup {
+        let setup = setup_chain(1480, chain, 1_000).await;
+        let conn = setup.pool.get().expect("conn");
+        conn.execute("DELETE FROM scanned_tip_blocks", []).expect("delete");
+        drop(conn);
+        setup
+    }
+
+    #[tokio::test]
+    async fn a_failed_birthday_lookup_is_retryable() {
+        let chain = MockChain::new(1500);
+        chain.fail_birthday.store(true, Ordering::SeqCst);
+        let err = full_scan(&fresh_wallet(chain).await).await.expect_err("no birthday");
+        assert!(matches!(err, ScanError::Intermittent(_)), "{err:?}");
+
+        let mut chain = MockChain::new(1500);
+        chain.birthday_body = Some("not a height".to_string());
+        let err = full_scan(&fresh_wallet(chain).await).await.expect_err("no birthday");
+        assert!(matches!(err, ScanError::InvalidNodeData(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_birthday_above_the_storable_heights_is_refused_and_nothing_is_stored() {
+        for birthday in [u64::MAX, i64::MAX as u64 + 1] {
+            let mut chain = MockChain::new(1500);
+            chain.birthday_body = Some(birthday.to_string());
+            let setup = fresh_wallet(chain).await;
+            let err = full_scan(&setup).await.expect_err("the birthday is refused");
+            assert!(matches!(err, ScanError::InvalidNodeData(_)), "{err:?}");
+            assert_eq!(row_count(&setup.pool, "scanned_tip_blocks"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_tip_lookup_in_a_fast_sync_is_retryable() {
+        let mut chain = MockChain::new(1500);
+        chain.fail_tip = true;
+        let setup = setup_chain(1480, chain, 1_000).await;
+        let err = setup
+            .coordinator
+            .run(
+                vec![account(&setup.pool)],
+                "password",
+                ScanMode::FastSync { safety_buffer: 10 },
+                0,
+                None,
+            )
+            .await
+            .expect_err("no tip");
+        assert!(matches!(err, ScanError::Intermittent(_)), "{err:?}");
+    }
+
+    /// Asserts the scan stopped with `InvalidNodeData` and stored nothing new.
+    async fn assert_refused_without_storing(setup: &Setup) {
+        let tips = stored_tips(&setup.pool);
+        let err = full_scan(setup).await.expect_err("the batch is refused");
+        assert!(matches!(err, ScanError::InvalidNodeData(_)), "{err:?}");
+        assert_eq!(stored_tips(&setup.pool), tips);
+        assert_eq!(row_count(&setup.pool, "outputs"), 0);
+        assert_eq!(row_count(&setup.pool, "inputs"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_block_above_the_storable_heights_is_refused_and_nothing_is_stored() {
+        // Heights are stored as SQLite integers: the block after `i64::MAX` would be stored as a negative height
+        let scanned_to = i64::MAX as u64;
+        let setup = setup_chain(scanned_to, MockChain::new(scanned_to + 5), 1_000).await;
+        assert_refused_without_storing(&setup).await;
+
+        let mut chain = MockChain::new(1500);
+        chain.wrong_height_at = Some((1485, u64::MAX));
+        assert_refused_without_storing(&setup_chain(1480, chain, 1_000).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_non_contiguous_batch_is_invalid_node_data_and_does_not_start_a_reorg_check() {
+        let mut chain = MockChain::new(1500);
+        chain.wrong_height_at = Some((1485, 1_000_000));
+        let mut setup = setup_chain(1480, chain, 1_000).await;
+        assert_refused_without_storing(&setup).await;
+        let stored_headers_read = setup
+            .server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| {
+                r.url.path() == "/get_header_by_height"
+                    && query_param(r, "height").parse::<u64>().expect("height") <= 1480
+            })
+            .count();
+        assert_eq!(
+            stored_headers_read, 1,
+            "only the startup reorg check reads a stored block's header"
+        );
+        assert!(
+            !drain(&mut setup.events)
+                .iter()
+                .any(|e| matches!(e, ProcessingEvent::ReorgDetected(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_database_fault_still_ends_the_scan_for_good() {
+        let setup = setup(1480, 1500).await;
+        let conn = setup.pool.get().expect("conn");
+        conn.execute("DROP TABLE scanned_tip_blocks", []).expect("drop");
+        drop(conn);
+        let err = full_scan(&setup).await.expect_err("no tip blocks table");
+        assert!(matches!(err, ScanError::DbError(_) | ScanError::Fatal(_)), "{err:?}");
+        assert!(!err.is_retryable(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_database_busy_at_the_start_of_a_scan_is_retryable() {
+        let setup = setup(1480, 1500).await;
+        let lock = setup.pool.get().expect("conn");
+        lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+        let err = full_scan(&setup).await.expect_err("the database is busy");
+        assert!(matches!(err, ScanError::DbError(_)), "{err:?}");
+        assert!(err.is_retryable(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_database_busy_during_the_received_memo_check_is_retryable() {
+        let setup = setup(1480, 1500).await;
+        let account = account(&setup.pool);
+        let key_manager = account.get_key_manager("password").expect("key manager");
+        let lock = setup.pool.get().expect("conn");
+        lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+        let mut conn = setup.pool.get().expect("conn");
+        let err =
+            super::super::dh_memo_migration::strip_received_memo_claims(&mut conn, account.id, &key_manager, None)
+                .expect_err("the database is busy");
+        let err = local_error(err);
+        assert!(matches!(err, ScanError::DbError(_)), "{err:?}");
+        assert!(err.is_retryable(), "{err:?}");
+    }
+
+    fn failures(events: &[ProcessingEvent]) -> Vec<(i64, u64, String, bool)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ProcessingEvent::ScanStatus(ScanStatusEvent::Failed {
+                    account_id,
+                    last_scanned_height,
+                    error,
+                    retryable,
+                }) => Some((*account_id, *last_scanned_height, error.clone(), *retryable)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_scan_reports_the_failure_once_per_account() {
+        let (mut retried, err) = failed_reorg_check(HeaderFault::ServerError, 0, 1_000).await;
+        assert_eq!(
+            failures(&drain(&mut retried.events)),
+            vec![(retried.account_id, 1480, err.to_string(), true)]
+        );
+
+        let mut broken = setup(1480, 1500).await;
+        let conn = broken.pool.get().expect("conn");
+        conn.execute("DROP TABLE scanned_tip_blocks", []).expect("drop");
+        drop(conn);
+        let err = full_scan(&broken).await.expect_err("no tip blocks table");
+        // The last scanned height cannot be read without the table
+        assert_eq!(
+            failures(&drain(&mut broken.events)),
+            vec![(broken.account_id, 0, err.to_string(), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scan_after_a_failed_birthday_lookup_resumes_from_the_birthday() {
+        let chain = MockChain::new(1500);
+        chain.fork_from.store(0, Ordering::SeqCst);
+        chain.fail_birthday.store(true, Ordering::SeqCst);
+        let fail_birthday = chain.fail_birthday.clone();
+        let mut setup = setup_chain(1480, chain, 1_000).await;
+        let err = full_scan(&setup).await.expect_err("no birthday");
+        assert!(err.is_retryable(), "{err:?}");
+        assert_eq!(first_reorg(&drain(&mut setup.events)).new_height, 0);
+
+        fail_birthday.store(false, Ordering::SeqCst);
+        full_scan(&setup).await.expect("the node answers again");
+        assert!(drain(&mut setup.events).iter().any(|e| matches!(
+            e,
+            ProcessingEvent::ScanStatus(ScanStatusEvent::Completed { final_height: 1500, .. })
+        )));
+        let tips = stored_tips(&setup.pool);
+        assert_eq!(tips.first().map(|t| t.0), Some(BIRTHDAY_HEIGHT.cast_signed()));
     }
 
     /// Accounts scanned together while their scan cursors differ: the first is already scanned to the tip, the other

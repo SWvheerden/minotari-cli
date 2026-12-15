@@ -16,7 +16,7 @@ use crate::{
     exclusive_spend::{SpendProvenance, exclusively_spendable, memo_for_provenance},
     scanning::{
         BlockScanResult, InProgressScan, ScanConfig, TipInfo, check_key_managers, interface::BlockchainScanner,
-        validate_mined_timestamp,
+        validate_block_height, validate_mined_timestamp,
     },
 };
 use async_trait::async_trait;
@@ -595,6 +595,12 @@ where
                     },
                 };
                 let block_hash = tari_block.hash();
+                if let Err(e) = validate_block_height(tari_block.header.height, &block_hash) {
+                    let _unused = send_scan_result.send(Err(e)).await.inspect_err(|e| {
+                        error!("Failed to send download result with error: {}", e);
+                    });
+                    return;
+                }
                 let mined_timestamp = match validate_mined_timestamp(
                     tari_block.header.height,
                     &block_hash,

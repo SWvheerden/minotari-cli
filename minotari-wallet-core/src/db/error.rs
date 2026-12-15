@@ -1,3 +1,4 @@
+use rusqlite::ErrorCode;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -56,6 +57,33 @@ pub enum WalletDbError {
 
     #[error("Unexpected error: {0}")]
     Unexpected(String),
+}
+
+impl WalletDbError {
+    /// Whether the database was only briefly unavailable (busy, locked, or no pooled connection in time), so the same
+    /// operation may succeed later.
+    pub fn is_transient(&self) -> bool {
+        let is_busy = |e: &rusqlite::Error| {
+            matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            )
+        };
+        match self {
+            // r2d2 fails to hand out a connection only by timing out, and adds the last error when it could not open
+            // one at all: a lock is transient, anything else (not a database, cannot open, I/O) a local fault. It has
+            // no other way to tell.
+            WalletDbError::ConnectionError(e) => matches!(
+                e.to_string().as_str(),
+                "timed out waiting for connection"
+                    | "timed out waiting for connection: database is locked"
+                    | "timed out waiting for connection: database table is locked"
+            ),
+            WalletDbError::Rusqlite(e) => is_busy(e),
+            WalletDbError::Migration(rusqlite_migration::Error::RusqliteError { err, .. }) => is_busy(err),
+            _ => false,
+        }
+    }
 }
 
 // Convenience alias
