@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, named_params};
 use tari_transaction_components::transaction_components::Transaction;
 
 use crate::{
-    db::{self, CompletedTransaction, CompletedTransactionStatus, WalletDbResult},
+    db::{self, CompletedTransaction, CompletedTransactionStatus, WalletDbError, WalletDbResult},
     models::{WalletEvent, WalletEventType},
 };
 
@@ -19,9 +19,36 @@ pub fn check_mined_sends(conn: &mut Connection) -> WalletDbResult<()> {
         .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<i64>, _>>()?;
     for account_id in account_ids {
-        check_account(conn, account_id)?;
+        match check_account(conn, account_id) {
+            // Left unchecked, so it is tried again on the next open
+            Err(e) if is_unreadable_data(&e) => warn!(
+                target: "audit",
+                account_id = account_id,
+                error:% = e;
+                "Mined evidence check: account's sends cannot be read; leaving them"
+            ),
+            Err(e) => return Err(e),
+            Ok(_) => {},
+        }
     }
     Ok(())
+}
+
+/// Whether `e` comes from a stored value that cannot be decoded. Only these are skipped: any other error may have
+/// ended the transaction or be passing, and skipping it could leave a send unchecked for good.
+fn is_unreadable_data(e: &WalletDbError) -> bool {
+    matches!(
+        e,
+        WalletDbError::Decoding(_)
+            | WalletDbError::SerdeJson(_)
+            | WalletDbError::Rusqlite(
+                rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::IntegralValueOutOfRange(..)
+                    // What `map_row` returns for an unknown status
+                    | rusqlite::Error::ExecuteReturnedResults
+            )
+    )
 }
 
 /// Puts every send of `account_id` marked mined that the scan has no evidence for back to `Broadcast`, with a
@@ -58,9 +85,7 @@ fn check_account(conn: &mut Connection, account_id: i64) -> WalletDbResult<usize
                 );
                 continue;
             },
-            // A busy database is retried on the next open; one corrupt row must not make the wallet unopenable
-            Err(e) if e.is_transient() => return Err(e),
-            Err(e) => {
+            Err(e) if is_unreadable_data(&e) => {
                 warn!(
                     target: "audit",
                     account_id = account_id,
@@ -69,6 +94,7 @@ fn check_account(conn: &mut Connection, account_id: i64) -> WalletDbResult<usize
                 );
                 continue;
             },
+            Err(e) => return Err(e),
         }
         if !db::reset_mined_completed_transaction_to_broadcast(&tx, send.id)? {
             continue;
@@ -382,6 +408,41 @@ mod tests {
             )
             .expect("flag");
         assert_eq!(checked, 1);
+    }
+
+    #[test]
+    fn an_account_whose_mined_sends_cannot_be_read_is_left_unchecked_and_the_others_are_checked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = init_db(dir.path().join("unreadable.db")).expect("init db");
+        let mut conn = pool.get().expect("conn");
+        let mut sends = Vec::new();
+        for (n, name) in ["unreadable", "fine"].into_iter().enumerate() {
+            let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+            create_account(&conn, name, &wallet, "password").unwrap();
+            let account_id = get_account_by_name(&conn, name).unwrap().unwrap().id;
+            sends.push((account_id, forged_send(&conn, account_id, n as u64 + 1)));
+        }
+        conn.execute("UPDATE accounts SET mined_evidence_checked = 0", [])
+            .expect("unchecked");
+        conn.execute(
+            "UPDATE completed_transactions SET created_at = 'garbage' WHERE id = :id",
+            named_params! { ":id": sends[0].1.as_i64_wrapped() },
+        )
+        .expect("unreadable");
+
+        check_mined_sends(&mut conn).expect("check");
+
+        let flag = |account_id: i64| -> i64 {
+            conn.query_row(
+                "SELECT mined_evidence_checked FROM accounts WHERE id = :id",
+                named_params! { ":id": account_id },
+                |row| row.get(0),
+            )
+            .expect("flag")
+        };
+        assert_eq!(flag(sends[0].0), 0);
+        assert_eq!(flag(sends[1].0), 1);
+        assert_eq!(status(&conn, sends[1].1), CompletedTransactionStatus::Broadcast);
     }
 
     /// Records a forged mined send without inputs or change in `account_id`.
