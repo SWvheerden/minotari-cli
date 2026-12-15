@@ -47,14 +47,25 @@ fn check_account(conn: &mut Connection, account_id: i64) -> WalletDbResult<usize
 
     let mut reset = 0usize;
     for send in sends {
-        match has_scanned_evidence(&tx, &send)? {
-            Some(true) => continue,
-            Some(false) => {},
-            None => {
+        match has_scanned_evidence(&tx, &send) {
+            Ok(Some(true)) => continue,
+            Ok(Some(false)) => {},
+            Ok(None) => {
                 warn!(
                     target: "audit",
                     account_id = account_id;
                     "Mined evidence check: stored transaction cannot be decoded; leaving it"
+                );
+                continue;
+            },
+            // A busy database is retried on the next open; one corrupt row must not make the wallet unopenable
+            Err(e) if e.is_transient() => return Err(e),
+            Err(e) => {
+                warn!(
+                    target: "audit",
+                    account_id = account_id,
+                    error:% = e;
+                    "Mined evidence check: send cannot be checked; leaving it"
                 );
                 continue;
             },
@@ -337,6 +348,40 @@ mod tests {
             completed(&conn, send.tx_id).status,
             CompletedTransactionStatus::MinedConfirmed
         );
+    }
+
+    #[test]
+    fn a_send_whose_change_row_cannot_be_read_is_left_and_the_others_are_still_checked() {
+        let wallet = test_wallet();
+        let mut conn = wallet.pool.get().expect("conn");
+        let corrupt = record_send(&wallet, &conn, 1, &[1], Some(2));
+        mark_confirmed(&conn, corrupt.tx_id, 1, &FORGED_HASH);
+        conn.execute(
+            "UPDATE outputs SET output_hash = x'0102' WHERE created_by_request_id = :req",
+            named_params! { ":req": corrupt.request_id },
+        )
+        .expect("corrupt change hash");
+        let forged = record_send(&wallet, &conn, 2, &[3], Some(4));
+        mark_confirmed(&conn, forged.tx_id, 1, &FORGED_HASH);
+
+        assert_eq!(unchecked_then_check(&mut conn, wallet.account_id).expect("check"), 1);
+
+        assert_eq!(
+            completed(&conn, corrupt.tx_id).status,
+            CompletedTransactionStatus::MinedConfirmed
+        );
+        assert_eq!(
+            completed(&conn, forged.tx_id).status,
+            CompletedTransactionStatus::Broadcast
+        );
+        let checked: i64 = conn
+            .query_row(
+                "SELECT mined_evidence_checked FROM accounts WHERE id = :id",
+                named_params! { ":id": wallet.account_id },
+                |row| row.get(0),
+            )
+            .expect("flag");
+        assert_eq!(checked, 1);
     }
 
     /// Records a forged mined send without inputs or change in `account_id`.
