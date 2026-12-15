@@ -45,6 +45,7 @@ fn is_unreadable_data(e: &WalletDbError) -> bool {
                 rusqlite::Error::InvalidColumnType(..)
                     | rusqlite::Error::FromSqlConversionFailure(..)
                     | rusqlite::Error::IntegralValueOutOfRange(..)
+                    | rusqlite::Error::Utf8Error(..)
                     // What `map_row` returns for an unknown status
                     | rusqlite::Error::ExecuteReturnedResults
             )
@@ -416,7 +417,7 @@ mod tests {
         let pool = init_db(dir.path().join("unreadable.db")).expect("init db");
         let mut conn = pool.get().expect("conn");
         let mut sends = Vec::new();
-        for (n, name) in ["unreadable", "fine"].into_iter().enumerate() {
+        for (n, name) in ["not_a_date", "not_utf8", "fine"].into_iter().enumerate() {
             let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
             create_account(&conn, name, &wallet, "password").unwrap();
             let account_id = get_account_by_name(&conn, name).unwrap().unwrap().id;
@@ -428,7 +429,12 @@ mod tests {
             "UPDATE completed_transactions SET created_at = 'garbage' WHERE id = :id",
             named_params! { ":id": sends[0].1.as_i64_wrapped() },
         )
-        .expect("unreadable");
+        .expect("not a date");
+        conn.execute(
+            "UPDATE completed_transactions SET created_at = CAST(x'ff' AS TEXT) WHERE id = :id",
+            named_params! { ":id": sends[1].1.as_i64_wrapped() },
+        )
+        .expect("not utf-8");
 
         check_mined_sends(&mut conn).expect("check");
 
@@ -441,8 +447,9 @@ mod tests {
             .expect("flag")
         };
         assert_eq!(flag(sends[0].0), 0);
-        assert_eq!(flag(sends[1].0), 1);
-        assert_eq!(status(&conn, sends[1].1), CompletedTransactionStatus::Broadcast);
+        assert_eq!(flag(sends[1].0), 0);
+        assert_eq!(flag(sends[2].0), 1);
+        assert_eq!(status(&conn, sends[2].1), CompletedTransactionStatus::Broadcast);
     }
 
     /// Records a forged mined send without inputs or change in `account_id`.
