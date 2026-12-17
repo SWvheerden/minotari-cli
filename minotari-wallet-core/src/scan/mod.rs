@@ -170,6 +170,7 @@ mod config;
 mod coordinator;
 mod dh_memo_migration;
 mod exclusive_spend_migration;
+mod mined_evidence_migration;
 mod scanner_state_manager;
 
 pub use builder::Scanner;
@@ -179,6 +180,7 @@ pub use config::ScanRetryConfig;
 pub use config::ScanTimeoutConfig;
 pub use dh_memo_migration::check_received_memos;
 pub use exclusive_spend_migration::check_stored_outputs;
+pub(crate) use mined_evidence_migration::check_mined_sends;
 pub use types::ScanError;
 
 pub use block_processor::MemoInfo;

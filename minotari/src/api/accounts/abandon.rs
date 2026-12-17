@@ -55,9 +55,11 @@ pub struct AbandonSendResponse {
 ///
 /// Only a send that is `completed` or `broadcast` (not mined) can be abandoned.
 /// Unless `force` is set it must also be stalled: the node has not accepted it
-/// 10 times in a row. A send any of whose inputs is already spent on chain, or
-/// whose change output has already been seen on chain, cannot be abandoned;
-/// the wallet's scan settles it.
+/// 10 times in a row. A send the node keeps reporting as mined, which the
+/// wallet's scan has not seen, never stalls; give it up with `force`. A send
+/// any of whose inputs is already spent on chain, or whose change output has
+/// already been seen on chain, cannot be abandoned; the wallet's scan settles
+/// it.
 ///
 /// A send without a change output is refused unless `accept_unreconcilable` is
 /// set: the wallet recognises a send mined after all by its change output, so

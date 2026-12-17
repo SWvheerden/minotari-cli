@@ -672,10 +672,11 @@ pub enum Commands {
     /// Abandon a send the base node has not accepted, releasing its inputs.
     ///
     /// Only for a send that is completed or broadcast (not mined). Without `--force` the
-    /// send must also be stalled: the node has not accepted it 10 times in a row. A send
-    /// any of whose inputs is already spent on chain, whose change is already seen on
-    /// chain (it appears to have landed; wait for the scan), or whose change is an input
-    /// of another send, cannot be abandoned.
+    /// send must also be stalled: the node has not accepted it 10 times in a row. A send the
+    /// node keeps reporting as mined, which the wallet's scan has not seen, never stalls; give
+    /// it up with `--force`. A send any of whose inputs is already spent on chain, whose
+    /// change is already seen on chain (it appears to have landed; wait for the scan), or
+    /// whose change is an input of another send, cannot be abandoned.
     ///
     /// The wallet recognises a send mined after all by its change output. A send without
     /// one is refused unless `--accept-unreconcilable` is given: if it is mined, the
