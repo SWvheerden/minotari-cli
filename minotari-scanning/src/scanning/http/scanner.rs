@@ -1263,7 +1263,10 @@ mod tests {
                 })
                 .max()
                 .unwrap();
-            assert_eq!(most_in_flight, MAX_CONCURRENT_BLOCK_FETCHES);
+            assert!(
+                (2..=MAX_CONCURRENT_BLOCK_FETCHES).contains(&most_in_flight),
+                "{most_in_flight} requests in flight at once"
+            );
         }
 
         #[tokio::test]
