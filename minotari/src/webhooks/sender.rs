@@ -4,6 +4,9 @@ use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HTTP_TIMEOUT: u64 = 20;
+/// Most bytes of a 4xx body read, counted after decompression. The preview keeps 200
+/// characters, which never need more than this.
+const MAX_WEBHOOK_ERROR_BODY_BYTES: usize = 4 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -83,13 +86,7 @@ impl WebhookSender {
                     ))
                 } else if status.is_client_error() {
                     // 400-499: The receiver rejected us
-                    let body = response
-                        .text()
-                        .await
-                        .unwrap_or_default()
-                        .chars()
-                        .take(200)
-                        .collect::<String>();
+                    let body = read_error_preview(response).await.chars().take(200).collect::<String>();
                     DeliveryResult::PermanentFailure(format!("Client Error {}: {}", status, body))
                 } else {
                     // 500-599: Server error
@@ -116,6 +113,19 @@ impl WebhookSender {
 
         Ok(format!("t={},v1={}", timestamp, sig_hex))
     }
+}
+
+/// Reads at most [`MAX_WEBHOOK_ERROR_BODY_BYTES`] of the body; a read error keeps what was read.
+async fn read_error_preview(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_WEBHOOK_ERROR_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    body.truncate(MAX_WEBHOOK_ERROR_BODY_BYTES);
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 #[cfg(test)]
@@ -240,5 +250,70 @@ mod tests {
 
         // Should be Permanent
         assert!(matches!(result, DeliveryResult::PermanentFailure(_)));
+    }
+
+    fn client_error_body(result: &DeliveryResult) -> &str {
+        let DeliveryResult::PermanentFailure(text) = result else {
+            panic!("expected a permanent failure, got: {result:?}");
+        };
+        text.strip_prefix("Client Error 400 Bad Request: ")
+            .expect("client error text")
+    }
+
+    #[tokio::test]
+    async fn a_large_client_error_body_is_cut_to_200_characters() {
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gzip.write_all(&vec![b'x'; 1024 * 1024]).unwrap();
+        let gzip = gzip.finish().unwrap();
+
+        let plain = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(1024 * 1024)))
+            .mount(&plain)
+            .await;
+        let inflating = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("Content-Encoding", "gzip")
+                    .set_body_bytes(gzip),
+            )
+            .mount(&inflating)
+            .await;
+
+        let sender = WebhookSender::new();
+        for server in [&plain, &inflating] {
+            let result = sender.send(&server.uri(), "secret", "{}").await;
+            assert_eq!(client_error_body(&result), "x".repeat(200));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_error_body_is_not_read_to_the_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // The body never ends: reading all of it would wait for the 20 s request timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _unused = socket.read(&mut request).await.unwrap();
+            let chunk = "x".repeat(8 * 1024);
+            let head = "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let chunk = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let sender = WebhookSender::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            sender.send(&format!("http://{address}/"), "secret", "{}"),
+        )
+        .await
+        .expect("the preview stops reading once it has enough");
+        assert_eq!(client_error_body(&result), "x".repeat(200));
     }
 }

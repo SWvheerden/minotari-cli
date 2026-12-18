@@ -4056,6 +4056,7 @@ dependencies = [
  "config",
  "digest 0.10.7",
  "dirs-next 2.0.0",
+ "flate2",
  "hex",
  "hmac",
  "log",
@@ -4121,6 +4122,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "wiremock",
 ]
 
 [[package]]
@@ -4131,6 +4133,7 @@ dependencies = [
  "argon2 0.6.0",
  "chacha20poly1305 0.11.0-rc.3",
  "chrono",
+ "flate2",
  "hex",
  "include_dir",
  "log",

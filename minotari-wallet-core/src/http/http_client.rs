@@ -24,6 +24,10 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// The client uses exponential backoff between retries.
 const DEFAULT_MAX_RETRIES: u32 = 3;
 
+/// Most bytes of a non-2xx body read. It is only a preview for the error message, so a longer
+/// body is truncated rather than refused, and the status code is kept.
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
 /// Low-level HTTP client for Tari base node communication.
 ///
 /// This struct wraps a `reqwest` client with middleware for automatic retries
@@ -119,7 +123,7 @@ impl HttpClient {
     /// 3. Sends the request (with automatic retries for transient failures)
     /// 4. Records the request latency
     /// 5. Validates the response status
-    /// 6. Deserializes the response body as JSON
+    /// 6. Reads at most `max_bytes` of the decompressed body and deserializes it as JSON
     ///
     /// # Type Parameters
     ///
@@ -131,6 +135,7 @@ impl HttpClient {
     /// * `method` - The HTTP method (GET or POST)
     /// * `path` - The URL path to append to the base URL (e.g., `/get_tip_info`)
     /// * `body` - Optional JSON body for POST requests
+    /// * `max_bytes` - Largest success body accepted, counted after decompression
     ///
     /// # Returns
     ///
@@ -145,33 +150,13 @@ impl HttpClient {
     /// - [`HttpError::RequestFailed`] - Network error during request
     /// - [`HttpError::MiddlewareError`] - Retry middleware error
     /// - [`HttpError::ServerError`] - Server returned non-success status code
+    /// - [`HttpError::ResponseTooLarge`] - The success body is over `max_bytes`
     pub async fn send_request<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
         body: Option<serde_json::Value>,
-    ) -> Result<T, HttpError> {
-        self.send_request_with_limit(method, path, body, None).await
-    }
-
-    /// Sends a request while bounding the decompressed response body for a
-    /// small JSON endpoint. Other endpoints retain their existing behavior.
-    pub async fn send_request_capped<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<serde_json::Value>,
         max_bytes: usize,
-    ) -> Result<T, HttpError> {
-        self.send_request_with_limit(method, path, body, Some(max_bytes)).await
-    }
-
-    async fn send_request_with_limit<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<serde_json::Value>,
-        max_bytes: Option<usize>,
     ) -> Result<T, HttpError> {
         let start = Instant::now();
         let url = self.base_url.join(path)?;
@@ -204,24 +189,12 @@ impl HttpClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = if let Some(limit) = max_bytes {
-                String::from_utf8_lossy(&read_response_capped(resp, limit).await?).into_owned()
-            } else {
-                resp.text()
-                    .await
-                    .unwrap_or_else(|_| "Failed to read response body".into())
-            };
-            // The body is the node's text; it ends up in logs and on the terminal.
-            let body = crate::log::sanitize_node_text(&body);
+            let body = read_error_body(resp).await;
             return Err(HttpError::ServerError { status, body });
         }
 
-        if let Some(limit) = max_bytes {
-            let bytes = read_response_capped(resp, limit).await?;
-            Ok(serde_json::from_slice(&bytes)?)
-        } else {
-            Ok(resp.json().await?)
-        }
+        let bytes = read_response_capped(resp, max_bytes).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Updates the stored latency measurement.
@@ -260,6 +233,20 @@ async fn read_response_capped(mut response: reqwest::Response, limit: usize) -> 
     Ok(bytes)
 }
 
+/// Best-effort preview of an error body: at most [`MAX_ERROR_BODY_BYTES`] are read, a read error
+/// keeps what was read, and the text is sanitised because it ends up in logs and on the terminal.
+async fn read_error_body(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    body.truncate(MAX_ERROR_BODY_BYTES);
+    crate::log::sanitize_node_text(&String::from_utf8_lossy(&body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,7 +274,7 @@ mod tests {
             .await;
 
         let error = client(&server)
-            .send_request::<serde_json::Value>(Method::GET, "/broken", None)
+            .send_request::<serde_json::Value>(Method::GET, "/broken", None, 1024)
             .await
             .expect_err("the node failed");
         let HttpError::ServerError { body, .. } = &error else {
@@ -311,11 +298,119 @@ mod tests {
             .await;
 
         let error = client(&server)
-            .send_request::<u64>(Method::GET, "/odd", None)
+            .send_request::<u64>(Method::GET, "/odd", None, 64 * 1024)
             .await
             .expect_err("not a number");
         let shown = error.to_string();
         assert!(!shown.chars().any(char::is_control), "got: {shown:?}");
         assert!(shown.chars().count() <= 300, "got {} characters", shown.chars().count());
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(data).expect("compress");
+        encoder.finish().expect("compress")
+    }
+
+    #[tokio::test]
+    async fn a_body_up_to_the_cap_parses_and_one_byte_over_is_rejected() {
+        const CAP: usize = 1024;
+        let server = MockServer::start().await;
+        let at_cap = serde_json::to_string(&"x".repeat(CAP - 2)).expect("json");
+        assert_eq!(at_cap.len(), CAP);
+        let over_cap = serde_json::to_string(&"x".repeat(CAP - 1)).expect("json");
+        Mock::given(method("GET"))
+            .and(path("/at"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(at_cap))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/over"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(over_cap))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        client
+            .send_request::<String>(Method::GET, "/at", None, CAP)
+            .await
+            .expect("a body at the cap is read");
+        let error = client
+            .send_request::<String>(Method::GET, "/over", None, CAP)
+            .await
+            .expect_err("a body over the cap is refused");
+        assert!(
+            matches!(error, HttpError::ResponseTooLarge { limit: CAP }),
+            "got {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cap_counts_decompressed_bytes() {
+        const CAP: usize = 64 * 1024;
+        let compressed = gzip(&vec![b'x'; 4 * 1024 * 1024]);
+        assert!(compressed.len() < CAP, "the wire size alone must fit the cap");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bomb"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Encoding", "gzip")
+                    .set_body_bytes(compressed),
+            )
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .send_request::<serde_json::Value>(Method::GET, "/bomb", None, CAP)
+            .await
+            .expect_err("the inflated body is over the cap");
+        assert!(
+            matches!(error, HttpError::ResponseTooLarge { limit: CAP }),
+            "got {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_error_body_is_truncated_and_keeps_its_status() {
+        const CAP: usize = 64 * 1024;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/500"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("x".repeat(1024 * 1024)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/404"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("x".repeat(1024 * 1024)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/gzip"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .insert_header("Content-Encoding", "gzip")
+                    .set_body_bytes(gzip(&vec![b'x'; 1024 * 1024])),
+            )
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        for (route, expected) in [
+            ("/500", reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+            ("/404", reqwest::StatusCode::NOT_FOUND),
+            ("/gzip", reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let error = client
+                .send_request::<serde_json::Value>(Method::GET, route, None, CAP)
+                .await
+                .expect_err("the node failed");
+            let HttpError::ServerError { status, body } = &error else {
+                panic!("{route}: expected a server error, got {error}");
+            };
+            assert_eq!(*status, expected, "{route}");
+            assert!(body.chars().count() <= 256, "{route}");
+        }
     }
 }

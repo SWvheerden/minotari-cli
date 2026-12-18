@@ -50,6 +50,20 @@ use crate::http::{GetMempoolFeePerGramStatsResponse, JsonRpcResponse};
 
 use super::http_client::HttpClient;
 
+// Response caps count decompressed bytes: the client accepts gzip, so `Content-Length` says
+// nothing about the memory a reply takes.
+
+/// Tip info, height at time, transaction query, mempool fee stats (`count = 3`) and transaction
+/// submission. Legitimate replies are under 1 KiB; the rest is headroom, e.g. a long `details`.
+const MAX_SMALL_RESPONSE_BYTES: usize = 64 * 1024;
+/// A header carries up to 64 KiB of `pow_data`, about 128 KiB as hex, plus the other fields.
+const MAX_HEADER_RESPONSE_BYTES: usize = 256 * 1024;
+/// 50 hashes per call is about 30 KB as JSON number arrays; this still covers the protocol
+/// maximum of 512 hashes.
+const MAX_UTXOS_DELETED_INFO_RESPONSE_BYTES: usize = 1024 * 1024;
+/// One output preimage plus MMR proofs and roots: kilobytes.
+const MAX_BURN_PROOF_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// HTTP client for wallet operations against a Tari base node.
 ///
 /// This client provides high-level methods for common wallet operations,
@@ -108,7 +122,7 @@ impl WalletHttpClient {
         let path = format!("/get_header_by_height?height={height}");
         match self
             .http_client
-            .send_request_capped::<HeaderHash>(Method::GET, &path, None, 16 * 1024)
+            .send_request::<HeaderHash>(Method::GET, &path, None, MAX_HEADER_RESPONSE_BYTES)
             .await
         {
             Ok(header) => Ok(Some(FixedHash::try_from(header.hash)?)),
@@ -237,7 +251,7 @@ impl WalletHttpClient {
         debug!("HTTP: Requesting tip info from base node");
         let response = self
             .http_client
-            .send_request(Method::GET, "/get_tip_info", None)
+            .send_request(Method::GET, "/get_tip_info", None, MAX_SMALL_RESPONSE_BYTES)
             .await?;
         Ok(response)
     }
@@ -379,7 +393,7 @@ impl WalletHttpClient {
 
         let response: JsonRpcResponse<TxSubmissionResponse> = self
             .http_client
-            .send_request(Method::POST, "/json_rpc", Some(request))
+            .send_request(Method::POST, "/json_rpc", Some(request), MAX_SMALL_RESPONSE_BYTES)
             .await?;
 
         match response.result {
@@ -472,7 +486,10 @@ impl WalletHttpClient {
             excess_sig_nonce_hex, excess_sig_hex
         );
 
-        let response = self.http_client.send_request(Method::GET, &path, None).await?;
+        let response = self
+            .http_client
+            .send_request(Method::GET, &path, None, MAX_SMALL_RESPONSE_BYTES)
+            .await?;
 
         debug!("HTTP: Transaction query successful");
         Ok(response)
@@ -485,7 +502,10 @@ impl WalletHttpClient {
         );
         let path = format!("/get_height_at_time?time={}", epoch_time);
 
-        let response = self.http_client.send_request::<u64>(Method::GET, &path, None).await?;
+        let response = self
+            .http_client
+            .send_request::<u64>(Method::GET, &path, None, MAX_SMALL_RESPONSE_BYTES)
+            .await?;
 
         debug!("HTTP: Requesting block height successful");
         Ok(response)
@@ -501,7 +521,10 @@ impl WalletHttpClient {
         commitment: &[u8],
     ) -> Result<tari_transaction_components::rpc::models::GenerateBurnOutputProofResponse, anyhow::Error> {
         let path = format!("/generate_burn_output_proof?commitment={}", to_hex(commitment));
-        let response = self.http_client.send_request(Method::GET, &path, None).await?;
+        let response = self
+            .http_client
+            .send_request(Method::GET, &path, None, MAX_BURN_PROOF_RESPONSE_BYTES)
+            .await?;
         Ok(response)
     }
 
@@ -515,7 +538,7 @@ impl WalletHttpClient {
 
         let response = self
             .http_client
-            .send_request::<GetMempoolFeePerGramStatsResponse>(Method::GET, &path, None)
+            .send_request::<GetMempoolFeePerGramStatsResponse>(Method::GET, &path, None, MAX_SMALL_RESPONSE_BYTES)
             .await?;
 
         let stats: Vec<FeePerGramStat> = response
@@ -554,7 +577,12 @@ impl WalletHttpClient {
 
         let response = self
             .http_client
-            .send_request(Method::POST, "/get_utxos_deleted_info", Some(body))
+            .send_request(
+                Method::POST,
+                "/get_utxos_deleted_info",
+                Some(body),
+                MAX_UTXOS_DELETED_INFO_RESPONSE_BYTES,
+            )
             .await?;
 
         Ok(response)
@@ -601,7 +629,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/get_header_by_height"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(16 * 1024 + 1)))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(256 * 1024 + 1)))
             .mount(&server)
             .await;
         let client = WalletHttpClient::new(server.uri().parse().unwrap()).unwrap();
@@ -610,6 +638,103 @@ mod tests {
             .await
             .expect_err("body must be capped");
         assert!(error.to_string().contains("byte limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn block_hash_lookup_reads_a_header_with_maximal_pow_data_and_a_404_with_a_large_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/get_header_by_height"))
+            .and(query_param("height", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "height": 100,
+                "hash": vec![7u8; 32],
+                "pow": { "pow_algo": 1, "pow_data": "ab".repeat(65_535) },
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/get_header_by_height"))
+            .and(query_param("height", "101"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("x".repeat(1024 * 1024)))
+            .mount(&server)
+            .await;
+        let client = WalletHttpClient::new(server.uri().parse().unwrap()).unwrap();
+
+        assert_eq!(
+            client.get_block_hash_by_height(100).await.unwrap(),
+            Some(FixedHash::from([7u8; 32]))
+        );
+        assert_eq!(client.get_block_hash_by_height(101).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn every_endpoint_refuses_a_reply_one_byte_over_its_cap() {
+        const SMALL: usize = 64 * 1024;
+        const HEADER: usize = 256 * 1024;
+        const LARGE: usize = 1024 * 1024;
+        let server = MockServer::start().await;
+        for (route, http_method, cap) in [
+            ("/get_header_by_height", "GET", HEADER),
+            ("/get_tip_info", "GET", SMALL),
+            ("/json_rpc", "POST", SMALL),
+            ("/transactions", "GET", SMALL),
+            ("/get_height_at_time", "GET", SMALL),
+            ("/generate_burn_output_proof", "GET", LARGE),
+            ("/get_mempool_fee_per_gram_stats", "GET", SMALL),
+            ("/get_utxos_deleted_info", "POST", LARGE),
+        ] {
+            Mock::given(method(http_method))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(cap + 1)))
+                .mount(&server)
+                .await;
+        }
+        let client = WalletHttpClient::with_config(server.uri().parse().unwrap(), 0, Duration::from_secs(5)).unwrap();
+        let transaction = Transaction::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            PrivateKey::default(),
+            PrivateKey::default(),
+        );
+
+        let results = [
+            ("header", HEADER, client.get_block_hash_by_height(1).await.map(drop)),
+            ("tip", SMALL, client.get_tip_info().await.map(drop)),
+            ("submit", SMALL, client.submit_transaction(transaction).await.map(drop)),
+            (
+                "query",
+                SMALL,
+                client.transaction_query(&[0; 32], &[0; 32]).await.map(drop),
+            ),
+            ("height at time", SMALL, client.get_height_at_time(1).await.map(drop)),
+            (
+                "burn proof",
+                LARGE,
+                client.get_burn_output_proof(&[0; 32]).await.map(drop),
+            ),
+            (
+                "fee stats",
+                SMALL,
+                client.get_mempool_fee_per_gram_stats(3).await.map(drop),
+            ),
+            (
+                "deleted info",
+                LARGE,
+                client.get_utxos_deleted_info(vec![vec![0; 32]]).await.map(drop),
+            ),
+        ];
+        for (name, cap, result) in results {
+            let error = result.expect_err(name);
+            assert!(
+                matches!(
+                    error.downcast_ref::<crate::http::HttpError>(),
+                    Some(crate::http::HttpError::ResponseTooLarge { limit }) if *limit == cap
+                ),
+                "{name}: got {error}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -101,5 +101,8 @@ http = [
 ]
 wasm = ["web-sys", "js-sys", "serde-wasm-bindgen", "wasm-bindgen-futures"]
 
+[dev-dependencies]
+wiremock = "0.6.5"
+
 [lib]
 crate-type = ["cdylib", "rlib"]
