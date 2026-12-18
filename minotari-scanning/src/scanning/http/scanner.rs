@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use reqwest::Client;
@@ -120,6 +120,14 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
     }
     body.truncate(MAX_ERROR_BODY_BYTES);
     sanitize_node_text(&String::from_utf8_lossy(&body))
+}
+
+/// The start of a body the node sent, made safe to log. Only the first
+/// [`MAX_ERROR_BODY_BYTES`] are decoded, as at most [`MAX_NODE_TEXT_CHARS`] are kept.
+fn body_excerpt(body: &[u8]) -> String {
+    sanitize_node_text(&String::from_utf8_lossy(
+        body.get(..MAX_ERROR_BODY_BYTES).unwrap_or(body),
+    ))
 }
 
 /// Node-supplied text made safe to log: control characters are dropped, so the
@@ -367,7 +375,7 @@ where
             warn!(
                 "Failed to parse response body ({} bytes): {}",
                 body.len(),
-                sanitize_node_text(&String::from_utf8_lossy(&body))
+                body_excerpt(&body)
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -553,11 +561,12 @@ where
     }
 
     /// Fills in each block's wallet outputs from the block's full outputs, fetching at most
-    /// [`MAX_CONCURRENT_BLOCK_FETCHES`] blocks at a time.
+    /// [`MAX_CONCURRENT_BLOCK_FETCHES`] blocks at a time. The first error drops the fetches still
+    /// in flight.
     async fn complete_wallet_outputs(
         &self,
         results: Vec<(BlockScanResult, Vec<IncompleteScannedOutput>)>,
-    ) -> Vec<WalletResult<BlockScanResult>> {
+    ) -> WalletResult<Vec<BlockScanResult>> {
         stream::iter(results)
             .map(|(mut block, wallet_outputs)| async move {
                 if wallet_outputs.is_empty() {
@@ -587,7 +596,7 @@ where
                 Ok(block)
             })
             .buffer_unordered(MAX_CONCURRENT_BLOCK_FETCHES)
-            .collect()
+            .try_collect()
             .await
     }
 
@@ -630,7 +639,7 @@ where
             warn!(
                 "Failed to parse response body ({} bytes): {}",
                 body.len(),
-                sanitize_node_text(&String::from_utf8_lossy(&body))
+                body_excerpt(&body)
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -677,7 +686,7 @@ where
             warn!(
                 "Failed to parse response body ({} bytes): {}",
                 body.len(),
-                sanitize_node_text(&String::from_utf8_lossy(&body))
+                body_excerpt(&body)
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -893,16 +902,13 @@ where
                     network_results = network_results => network_results,
                     () = send_download.closed() => return,
                 };
-                let mut final_results = Vec::new();
-                for r in network_results {
-                    match r {
-                        Ok(block_result) => final_results.push(block_result),
-                        Err(e) => {
-                            send_download.send(Err(e)).await.ok();
-                            return;
-                        },
-                    }
-                }
+                let mut final_results = match network_results {
+                    Ok(blocks) => blocks,
+                    Err(e) => {
+                        send_download.send(Err(e)).await.ok();
+                        return;
+                    },
+                };
 
                 final_results.sort_by_key(|a| a.height);
 
@@ -1191,7 +1197,7 @@ mod tests {
         use tari_utilities::ByteArray;
         use wiremock::{
             Mock, MockServer, Request, Respond, ResponseTemplate,
-            matchers::{method, path},
+            matchers::{method, path, query_param},
         };
 
         use super::*;
@@ -1235,6 +1241,87 @@ mod tests {
             assert_eq!(scanned.account_id, 3);
         }
 
+        /// A scanner on `server` and `count` blocks that each hold an output of its wallet.
+        fn scanner_with_wallet_blocks(
+            server: &MockServer,
+            count: u8,
+        ) -> (
+            HttpBlockchainScanner<KeyManager>,
+            Vec<(BlockScanResult, Vec<IncompleteScannedOutput>)>,
+        ) {
+            let key_manager = KeyManager::new_random().unwrap();
+            let output = create_wallet_output_with_data(
+                push_pubkey_script(&key_manager.get_spend_key().pub_key),
+                OutputFeatures::default(),
+                &TestParams::new(&key_manager),
+                MicroMinotari(10_000),
+                &key_manager,
+            )
+            .unwrap()
+            .to_transaction_output()
+            .unwrap();
+            let summary = ScanningOutputStruct::try_from(MinimalUtxoSyncInfo {
+                output_hash: output.hash().to_vec(),
+                commitment: output.commitment.to_vec(),
+                encrypted_data: output.encrypted_data.to_byte_vec(),
+                sender_offset_public_key: output.sender_offset_public_key.to_vec(),
+            })
+            .unwrap();
+            let mut scanner = test_scanner(server);
+            scanner.key_managers = vec![(1, key_manager)];
+            let wallet_output = scanner
+                .scan_for_recoverable_output(&summary)
+                .unwrap()
+                .expect("recovered");
+            let blocks = (0..count)
+                .map(|i| {
+                    let block = BlockScanResult {
+                        height: u64::from(i),
+                        block_hash: FixedHash::from([i; 32]),
+                        wallet_outputs: Vec::new(),
+                        inputs: Vec::new(),
+                        mined_timestamp: 0,
+                    };
+                    (block, vec![wallet_output.clone()])
+                })
+                .collect();
+            (scanner, blocks)
+        }
+
+        #[tokio::test]
+        async fn a_failed_block_fetch_ends_the_batch_without_waiting_for_the_others() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/get_utxos_by_block"))
+                .and(query_param("header_hash", FixedHash::from([0u8; 32]).to_hex()))
+                .respond_with(ResponseTemplate::new(500))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/get_utxos_by_block"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "header_hash": [], "height": 0, "outputs": [], "mined_timestamp": 0,
+                        }))
+                        .set_delay(Duration::from_secs(10)),
+                )
+                .mount(&server)
+                .await;
+            let (mut scanner, blocks) = scanner_with_wallet_blocks(&server, 4);
+            scanner.timeout = Duration::from_secs(30);
+
+            let started = Instant::now();
+            let result = scanner.complete_wallet_outputs(blocks).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "took {:?}",
+                started.elapsed()
+            );
+            assert!(result.is_err());
+        }
+
         #[tokio::test]
         async fn block_outputs_are_fetched_at_most_four_at_a_time() {
             // Each reply is held back for `DELAY`, so requests that arrive closer together than that
@@ -1259,45 +1346,9 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let key_manager = KeyManager::new_random().unwrap();
-            let output = create_wallet_output_with_data(
-                push_pubkey_script(&key_manager.get_spend_key().pub_key),
-                OutputFeatures::default(),
-                &TestParams::new(&key_manager),
-                MicroMinotari(10_000),
-                &key_manager,
-            )
-            .unwrap()
-            .to_transaction_output()
-            .unwrap();
-            let summary = ScanningOutputStruct::try_from(MinimalUtxoSyncInfo {
-                output_hash: output.hash().to_vec(),
-                commitment: output.commitment.to_vec(),
-                encrypted_data: output.encrypted_data.to_byte_vec(),
-                sender_offset_public_key: output.sender_offset_public_key.to_vec(),
-            })
-            .unwrap();
-            let mut scanner = test_scanner(&server);
-            scanner.key_managers = vec![(1, key_manager)];
-            let wallet_output = scanner
-                .scan_for_recoverable_output(&summary)
-                .unwrap()
-                .expect("recovered");
-            let blocks = (0..10u8)
-                .map(|i| {
-                    let block = BlockScanResult {
-                        height: u64::from(i),
-                        block_hash: FixedHash::from([i; 32]),
-                        wallet_outputs: Vec::new(),
-                        inputs: Vec::new(),
-                        mined_timestamp: 0,
-                    };
-                    (block, vec![wallet_output.clone()])
-                })
-                .collect();
+            let (scanner, blocks) = scanner_with_wallet_blocks(&server, 10);
 
-            let results = scanner.complete_wallet_outputs(blocks).await;
-            assert!(results.iter().all(Result::is_ok));
+            scanner.complete_wallet_outputs(blocks).await.unwrap();
             let mut arrivals = arrivals.lock().unwrap().clone();
             assert_eq!(arrivals.len(), 10);
             arrivals.sort();
