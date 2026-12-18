@@ -1151,7 +1151,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let _results = test_scanner(&server).scan_blocks(&ScanConfig::default()).await.unwrap();
+        let mut results = test_scanner(&server).scan_blocks(&ScanConfig::default()).await.unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
 
         let pages = server
@@ -1163,6 +1163,10 @@ mod tests {
             .count();
         // Both channels full, one page held by each task, one being fetched.
         assert!(pages <= 2 * SCAN_CHANNEL_CAPACITY + 3, "{pages} pages fetched");
+        // The pipeline ran and filled up before it stalled.
+        assert!(pages > SCAN_CHANNEL_CAPACITY, "{pages} pages fetched");
+        let first = results.try_recv().expect("a batch is waiting");
+        assert_eq!(first.expect("the batch is valid").len(), 1);
     }
 
     #[test]
