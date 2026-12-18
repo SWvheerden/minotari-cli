@@ -45,15 +45,20 @@ pub const MAX_BACKOFF_SECONDS: u64 = 60;
 const MAX_TIP_INFO_RESPONSE_BYTES: usize = 64 * 1024;
 /// `/get_header_by_height`: up to 64 KiB of `pow_data`, about 128 KiB as hex, plus the other fields.
 const MAX_HEADER_RESPONSE_BYTES: usize = 256 * 1024;
-/// `/sync_utxos_by_block`: minimal UTXO info for up to `limit` blocks (node maximum 2000). Paging
-/// is sequential, so one reply is in memory at a time; a lower cap risks stalling a scan of dense blocks.
+/// `/sync_utxos_by_block`: minimal UTXO info for up to `limit` blocks (node maximum 2000); a lower
+/// cap risks stalling a scan of dense blocks. A scan holds at most about
+/// `2 * SCAN_CHANNEL_CAPACITY + 3` pages at once (both channels full, one page held by each task,
+/// one being read), and a parsed page can take several times its JSON size.
 const MAX_SYNC_UTXOS_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 /// `/get_utxos_by_block`: the full outputs of one block, tens of MB at most. These run
 /// [`MAX_CONCURRENT_BLOCK_FETCHES`] at a time, so the cap stays well below the sync cap.
 const MAX_BLOCK_UTXOS_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-/// Most `/get_utxos_by_block` requests in flight at once, bounding their memory to
-/// `MAX_CONCURRENT_BLOCK_FETCHES * MAX_BLOCK_UTXOS_RESPONSE_BYTES`.
+/// Most `/get_utxos_by_block` requests in flight at once, bounding their response bytes to
+/// `MAX_CONCURRENT_BLOCK_FETCHES * MAX_BLOCK_UTXOS_RESPONSE_BYTES`; the parsed outputs come on top.
 const MAX_CONCURRENT_BLOCK_FETCHES: usize = 4;
+/// Capacity of each scan pipeline channel. Kept small for backpressure: the downloader waits for
+/// processing, and processing for the consumer, so only a few pages are in memory at a time.
+const SCAN_CHANNEL_CAPACITY: usize = 2;
 
 /// Number of pages the scanner will accept for a single starting header before it
 /// gives up on the peer.
@@ -96,15 +101,6 @@ async fn read_body_capped(response: reqwest::Response, max_bytes: usize, what: &
     }
 
     Ok(body)
-}
-
-/// Reads a response body under the size cap and decodes it as UTF-8, lossily.
-///
-/// Used for diagnostics (error bodies) and for the small JSON replies parsed with
-/// `serde_json::from_str`.
-async fn read_body_text_capped(response: reqwest::Response, max_bytes: usize, what: &str) -> WalletResult<String> {
-    let bytes = read_body_capped(response, max_bytes, what).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Most bytes of an error response body read for logging.
@@ -366,12 +362,12 @@ where
             ));
         }
 
-        let body_text = read_body_text_capped(response, MAX_BLOCK_UTXOS_RESPONSE_BYTES, "get_utxos_by_block").await?;
-        let sync_response: GetUtxosByBlockResponse = serde_json::from_str(&body_text).map_err(|e| {
+        let body = read_body_capped(response, MAX_BLOCK_UTXOS_RESPONSE_BYTES, "get_utxos_by_block").await?;
+        let sync_response: GetUtxosByBlockResponse = serde_json::from_slice(&body).map_err(|e| {
             warn!(
                 "Failed to parse response body ({} bytes): {}",
-                body_text.len(),
-                sanitize_node_text(&body_text)
+                body.len(),
+                sanitize_node_text(&String::from_utf8_lossy(&body))
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -628,13 +624,13 @@ where
             ));
         }
 
-        let body_text = read_body_text_capped(response, MAX_TIP_INFO_RESPONSE_BYTES, "get_tip_info").await?;
+        let body = read_body_capped(response, MAX_TIP_INFO_RESPONSE_BYTES, "get_tip_info").await?;
 
-        let tip_response: HttpTipInfoResponse = serde_json::from_str(&body_text).map_err(|e| {
+        let tip_response: HttpTipInfoResponse = serde_json::from_slice(&body).map_err(|e| {
             warn!(
                 "Failed to parse response body ({} bytes): {}",
-                body_text.len(),
-                sanitize_node_text(&body_text)
+                body.len(),
+                sanitize_node_text(&String::from_utf8_lossy(&body))
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -675,13 +671,13 @@ where
             ));
         }
 
-        let body = read_body_text_capped(response, MAX_HEADER_RESPONSE_BYTES, "get_header_by_height").await?;
+        let body = read_body_capped(response, MAX_HEADER_RESPONSE_BYTES, "get_header_by_height").await?;
 
-        let header_response: HttpBlockHeader = serde_json::from_str(&body).map_err(|e| {
+        let header_response: HttpBlockHeader = serde_json::from_slice(&body).map_err(|e| {
             warn!(
                 "Failed to parse response body ({} bytes): {}",
                 body.len(),
-                sanitize_node_text(&body)
+                sanitize_node_text(&String::from_utf8_lossy(&body))
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -716,8 +712,8 @@ where
             ));
         }
 
-        let (send_scan_result, mut rec_scan_result) = mpsc::channel(1000);
-        let (send_download, rec_download) = mpsc::channel(1000);
+        let (send_scan_result, mut rec_scan_result) = mpsc::channel(SCAN_CHANNEL_CAPACITY);
+        let (send_download, rec_download) = mpsc::channel(SCAN_CHANNEL_CAPACITY);
         self.update_scan_config(config)?;
         let mut download_scanner = self.clone();
         let scan_config = config.clone();
@@ -1119,6 +1115,54 @@ mod tests {
             .await
             .expect_err("over the cap");
         assert!(error.to_string().contains("byte limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_scan_stops_downloading_while_its_results_are_not_read() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/get_tip_info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "best_block_height": 1_000_000,
+                    "best_block_hash": vec![1u8; 32],
+                    "accumulated_difficulty": "1",
+                    "pruned_height": 0,
+                    "timestamp": 0,
+                },
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/get_header_by_height"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "height": 0, "hash": vec![1u8; 32], "timestamp": 0,
+            })))
+            .mount(&server)
+            .await;
+        // A page that always has a next page: only backpressure stops the downloader.
+        let hash = format!("{}=", "A".repeat(43));
+        Mock::given(path("/sync_utxos_by_block"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "blocks": [{ "header_hash": hash, "height": 1, "outputs": [], "inputs": [], "mined_timestamp": 0 }],
+                "has_next_page": true,
+                "next_header_to_scan": "",
+            })))
+            .mount(&server)
+            .await;
+
+        let _results = test_scanner(&server).scan_blocks(&ScanConfig::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let pages = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/sync_utxos_by_block")
+            .count();
+        // Both channels full, one page held by each task, one being fetched.
+        assert!(pages <= 2 * SCAN_CHANNEL_CAPACITY + 3, "{pages} pages fetched");
     }
 
     #[test]
